@@ -1,0 +1,833 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0b1424">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="IPTV Player">
+<meta name="robots" content="noindex">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
+<title>IPTV Player</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anek+Latin:wdth,wght@75..125,400..800&display=swap">
+<style>
+:root, [data-theme=midnight] { --bg:#0b1424; --surface:#131f36; --raise:#1f2f4d; --text:#f3f7fd; --dim:#a0b1cc; --accent:#4cc2ff; --on:#04243a; color-scheme:dark; }
+[data-theme=graphite] { --bg:#17181a; --surface:#222427; --raise:#34373b; --text:#f6f6f5; --dim:#abaeb3; --accent:#ffb84d; --on:#2b1a00; color-scheme:dark; }
+[data-theme=emerald] { --bg:#08201a; --surface:#0f2e26; --raise:#1a453a; --text:#effbf6; --dim:#9cc4b6; --accent:#46e0a0; --on:#04291a; color-scheme:dark; }
+[data-theme=daylight] { --bg:#f3f6fa; --surface:#ffffff; --raise:#dfe6ef; --text:#121a26; --dim:#526078; --accent:#0b62d6; --on:#ffffff; color-scheme:light; }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+body { margin:0; height:100dvh; overflow:hidden; background:var(--bg); color:var(--text); font:16px/1.35 "Anek Latin", "Segoe UI", system-ui, sans-serif; }
+button, input, select { font:inherit; color:inherit; }
+button, .btn { display:inline-flex; align-items:center; justify-content:center; gap:9px; min-height:42px; padding:0 16px; border:0; border-radius:9px;
+  background:var(--surface); color:var(--text); text-decoration:none; white-space:nowrap; cursor:pointer; }
+button:hover, .btn:hover { background:var(--raise); }
+.main, .main:hover { background:var(--accent); color:var(--on); font-weight:600; } .main:hover { filter:brightness(1.08); }
+:focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+svg.i { width:22px; height:22px; flex:none; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+.icon { width:42px; padding:0; }
+input, select { min-width:0; height:42px; padding:0 14px; border:0; border-radius:9px; background:var(--surface); }
+select { cursor:pointer; } select option { background:var(--surface); color:var(--text); }
+input::placeholder { color:var(--dim); opacity:1; }
+h1, h2 { margin:0; font-weight:700; line-height:1.1; letter-spacing:-.015em; }
+
+/* ---- Channels. While watching, this same block becomes the side guide ---- */
+#browser { position:fixed; inset:0; display:grid; grid-template:auto 1fr / 236px 1fr; }
+#side { grid-row:1 / -1; display:flex; flex-direction:column; min-height:0; padding:22px 14px 16px; background:var(--surface); }
+#brand { display:flex; align-items:center; gap:10px; padding:0 10px 20px; font-size:19px; font-weight:700; }
+#brand svg { color:var(--accent); }
+#groups { flex:1; min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:2px; scrollbar-width:thin; scrollbar-color:var(--raise) transparent; }
+#groups button { justify-content:space-between; flex:none; min-height:38px; padding:2px 12px 0; background:none; color:var(--dim); }
+#groups button:hover { color:var(--text); background:var(--raise); }
+#groups [aria-pressed=true], #groups [aria-pressed=true]:hover { background:var(--accent); color:var(--on); font-weight:600; }
+#groups small { font-size:14px; opacity:.75; }
+.themes { display:flex; gap:9px; }
+#side .themes { padding:16px 10px 0; }
+#phoneBtn { flex:none; margin-top:12px; background:var(--raise); } #phoneBtn:hover { background:var(--accent); color:var(--on); }
+.themes button { width:32px; min-height:32px; padding:0; border-radius:50%; background:linear-gradient(135deg, var(--bg) 50%, var(--accent) 50%); box-shadow:inset 0 0 0 2px var(--dim); }
+.themes [aria-pressed=true] { outline:2px solid var(--ring); outline-offset:3px; }
+.tools { display:flex; gap:10px; padding:20px 32px 14px; min-width:0; }
+.find { flex:1; position:relative; min-width:0; }
+.find svg { position:absolute; left:14px; top:10px; color:var(--dim); pointer-events:none; }
+#search { width:100%; padding-left:46px; }
+#country { width:200px; }
+#hd[aria-pressed=true] { background:var(--accent); color:var(--on); font-weight:600; }
+#wall { min-width:0; overflow-y:auto; padding:6px 32px 130px; scrollbar-color:var(--raise) transparent; }
+#heading { font-size:32px; } #heading span { margin-left:12px; font-size:17px; font-weight:400; letter-spacing:0; color:var(--dim); }
+
+.hero { position:relative; isolation:isolate; display:flex; align-items:center; gap:36px; min-height:264px; margin-bottom:34px; padding:34px 40px; border-radius:18px; overflow:hidden; background:var(--tint, #101a2c); color:#fff; }
+.hero > .glow { z-index:-2; opacity:.9; filter:blur(48px) saturate(1.5); } .hero::before { content:""; position:absolute; inset:0; z-index:-1; background:linear-gradient(90deg, #070c16e6 20%, #070c1652); }
+.hero div { flex:1; min-width:0; }
+.hero h1 { font-size:48px; overflow-wrap:anywhere; } .hero p { margin:8px 0 22px; font-size:18px; color:#d5deec; }
+.hero .plate { width:290px; margin:0; flex:none; }
+.hero .main svg { margin-left:-4px; }
+
+.shelf { margin-bottom:22px; }
+.shelf header { display:flex; align-items:center; gap:8px; margin-bottom:12px; }
+.shelf h2 { font-size:22px; margin-right:auto; }
+.shelf header button { min-height:34px; background:none; color:var(--dim); } .shelf header button:hover { background:var(--surface); color:var(--text); }
+.shelf header .icon { width:34px; }
+.tiles { margin:0; padding:0; list-style:none; }
+.shelf .tiles { display:flex; gap:16px; margin:0 -32px; padding:6px 32px 8px; overflow-x:auto; scroll-padding:32px; scrollbar-width:none; }
+.shelf li { flex:0 0 188px; }
+#list { display:grid; grid-template-columns:repeat(auto-fill, minmax(180px, 1fr)); gap:24px 16px; margin-top:20px; }
+.tiles li { position:relative; min-width:0; }
+.pick { display:block; width:100%; min-height:0; padding:0; background:none; text-align:left; white-space:normal; border-radius:12px; }
+.pick:hover { background:none; }
+.plate { position:relative; isolation:isolate; display:grid; place-items:center; aspect-ratio:16/10; margin-bottom:9px; border-radius:12px; background:var(--tint, #f4f6f9); color:#fff; overflow:hidden; transition:transform .16s ease-out, box-shadow .16s ease-out; }
+.plate.logo { background:#f4f6f9; box-shadow:inset 0 0 0 1px #0b142414; }
+.plate img:not(.glow) { position:absolute; inset:0; width:100%; height:100%; padding:15% 17%; object-fit:contain; }
+.glow { position:absolute; inset:-35%; z-index:-1; width:170%; height:170%; object-fit:cover; filter:blur(26px) saturate(1.7); opacity:.42; pointer-events:none; }
+.mono { font-size:40px; font-weight:700; letter-spacing:-.02em; }
+.q { position:absolute; right:7px; bottom:7px; padding:3px 7px 1px; border-radius:5px; background:#0a1220d9; color:#fff; font-size:12.5px; line-height:1.2; }
+.pick:hover .plate { transform:translateY(-3px); box-shadow:0 10px 22px #0006; }
+.on .plate, .on .pick:hover .plate { box-shadow:0 0 0 3px var(--bg), 0 0 0 6px var(--accent); }
+.pick b { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; font-weight:600; line-height:1.2; overflow-wrap:anywhere; }
+.pick small { display:block; margin-top:2px; font-size:14px; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pick small:empty { display:none; }
+.on small { color:var(--accent); font-weight:600; }
+.star { position:absolute; right:7px; top:7px; width:34px; min-height:34px; padding:0; border-radius:50%; background:#0a1220d9; color:#fff; opacity:0; }
+.star:hover { background:#0a1220; } .star svg { width:18px; height:18px; }
+li:hover .star, .star:focus-visible, .star[aria-pressed=true] { opacity:1; }
+[aria-pressed=true] > svg.starry { fill:#ffc53d; stroke:#ffc53d; }
+#empty { max-width:46ch; margin:20px 0; font-size:18px; color:var(--dim); } #empty button { margin-top:16px; display:flex; }
+#closeGuide { display:none; }
+body.home:not(.watch) :is(#list, #heading), body:not(.home) #home, body.watch #home { display:none; }
+
+/* ---- Picture ---- */
+#stage { --surface:#ffffff1f; --raise:#ffffff3d; --text:#fff; --dim:#c9d3e2; position:fixed; inset:0; overflow:hidden; background:#000; color:#fff; color-scheme:dark; }
+#stage select option { background:#131f36; }
+video { position:absolute; inset:0; width:100%; height:100%; }
+#cover { position:absolute; inset:0; isolation:isolate; background:linear-gradient(#0a1220d1, #0a1220d1), var(--tint, #0a1220); transition:opacity .2s; }
+#cover .glow { opacity:.5; filter:blur(70px) saturate(1.5); }
+.open #cover { opacity:0; pointer-events:none; transition:opacity .7s; }
+#message { position:absolute; inset:0 0 90px; display:grid; place-content:center; justify-items:center; gap:24px; padding:24px; text-align:center; }
+#message .plate { width:250px; margin:0; box-shadow:0 22px 60px #0009; }
+#messageText { max-width:34ch; margin:0; font-size:22px; line-height:1.35; text-wrap:balance; }
+#message.bad #messageText { max-width:52ch; font-size:19px; }
+#failed { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; }
+#loading { width:190px; height:4px; border-radius:2px; background:#ffffff2e; overflow:hidden; }
+#loading i { display:block; width:40%; height:100%; border-radius:2px; background:var(--accent); animation:slide 1.3s infinite ease-in-out; }
+@keyframes slide { from { transform:translateX(-110%); } to { transform:translateX(270%); } }
+#back { position:absolute; left:26px; top:22px; }
+#back, #failed > :not(.main) { background:#0a1220b8; } #back:hover, #failed > :not(.main):hover { background:#24334d; }
+#panel { position:absolute; inset:auto 0 0; padding:120px 28px 22px; background:linear-gradient(#0000, #050a13eb 65%); }
+#title { font-size:36px; overflow-wrap:anywhere; }
+#facts { display:flex; flex-wrap:wrap; gap:2px 20px; margin:5px 0 16px; font-size:17px; color:var(--dim); }
+#facts .hd { color:var(--accent); font-weight:600; }
+.keys { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+#panel .icon, #guideBtn, #panel .vlc { background:none; } #panel .icon:hover, #guideBtn:hover, #panel .vlc:hover, #guideBtn[aria-pressed=true] { background:var(--raise); }
+#panel .playPause, #panel .playPause:hover { width:52px; min-height:52px; margin-right:6px; border-radius:50%; background:#fff; color:#0a1220; }
+.gap { flex:1; }
+#volume { width:104px; height:42px; padding:0; background:none; accent-color:#fff; cursor:pointer; }
+#audioField { display:flex; align-items:center; margin-left:8px; border-radius:9px; padding-left:14px; background:var(--surface); }
+#audioField select { background:none; padding-left:8px; font-weight:600; }
+#seek { width:100%; height:20px; margin:0 0 10px; padding:0; background:none; accent-color:var(--accent); }
+#back, #panel { transition:opacity .25s; }
+.idle.open { cursor:none; } .idle.open #back, .idle.open #panel { opacity:0; pointer-events:none; }
+#mini { display:none; }
+#toast { position:absolute; right:26px; top:22px; padding:9px 16px 7px; border-radius:9px; background:#0a1220d9; font-size:18px; }
+
+body.watch #browser { inset:0 0 0 auto; width:400px; visibility:hidden; display:flex; flex-direction:column; background:var(--bg); }
+body.watch.guide #browser { visibility:visible; }
+body.watch.guide #stage { right:400px; }
+body.watch #side { order:1; display:block; padding:2px 16px 12px; background:none; }
+body.watch :is(#brand, #phoneBtn, #side .themes, #settingsBtn, #groups .homeItem, #groups small) { display:none; }
+body.watch #groups { flex-direction:row; gap:7px; overflow:auto hidden; scrollbar-width:none; }
+body.watch #groups button { min-height:34px; padding:2px 14px 0; border-radius:17px; } body.watch #groups button[aria-pressed=false] { background:var(--surface); }
+body.watch .tools { flex-wrap:wrap; padding:16px 16px 10px; } body.watch .find { flex:1 0 calc(100% - 60px); order:-2; }
+body.watch #closeGuide { display:inline-flex; order:-1; } body.watch #country { flex:1; width:auto; }
+body.watch #wall { order:2; flex:1; padding:8px 16px 24px; }
+body.watch #heading { font-size:22px; } body.watch #heading span { font-size:15px; margin-left:9px; }
+body.watch #list { grid-template-columns:1fr; gap:3px; margin-top:12px; }
+body.watch .pick { display:grid; grid-template:1fr auto auto 1fr / 84px 1fr; gap:0 13px; padding:6px 46px 6px 6px; }
+body.watch .pick:hover { background:var(--surface); } body.watch .on .pick { background:var(--raise); }
+body.watch #list .plate { grid-area:1 / 1 / -1 / 2; margin:0; border-radius:8px; box-shadow:none; transform:none; } body.watch #list .mono { font-size:21px; } body.watch #list .q { display:none; }
+body.watch .pick b { grid-area:2 / 2; } body.watch .pick small { grid-area:3 / 2; }
+body.watch #list .star { top:calc(50% - 17px); background:none; color:var(--dim); }
+
+/* Browsing with a channel on: the picture keeps playing in the corner */
+body:not(.watch) #stage { inset:auto 24px 24px auto; width:380px; aspect-ratio:16/9; border-radius:14px; box-shadow:0 16px 48px #000a, 0 0 0 1px #ffffff26; }
+body:not(.watch) :is(#back, #panel, #failed, #loading, #message .plate) { display:none; }
+body:not(.watch) #message { inset:0 0 30px; } body:not(.watch) #messageText { font-size:16px !important; }
+body:not(.watch) #mini { position:absolute; inset:auto 0 0; display:flex; align-items:center; gap:6px; padding:30px 9px 9px; background:linear-gradient(#0000, #050a13e6 60%); }
+#expand, #expand:hover { flex:1; min-width:0; justify-content:flex-start; padding:0 6px; background:none; font-weight:600; }
+#expand::before { content:""; position:absolute; inset:-190px 0 0; } #expand span { overflow:hidden; text-overflow:ellipsis; }
+#mini .icon { position:relative; width:36px; min-height:36px; }
+#mini { transition:opacity .2s; }
+#unmute { position:absolute; right:22px; top:18px; } body:not(.watch) #unmute { display:none; }
+#phone p { margin:0 0 16px; } #qr { width:230px; margin:0 auto 16px; padding:14px; border-radius:12px; background:#fff; } #qr:empty { display:none; } #qr svg { display:block; width:100%; height:auto; }
+#phoneLink { font-size:14px; color:var(--dim); overflow-wrap:anywhere; user-select:all; } #phoneOff { background:var(--bg); }
+@media (hover:hover) { .idle.open:not(:hover, :focus-within) #mini { opacity:0; } }
+
+dialog { width:min(500px, calc(100vw - 32px)); padding:28px; border:0; border-radius:18px; background:var(--surface); color:var(--text); }
+dialog::backdrop { background:#050a13b3; }
+dialog h2 { font-size:26px; margin-bottom:20px; } dialog label, .field { display:block; margin-bottom:20px; }
+dialog label small { display:block; margin:1px 0 8px; font-size:15px; color:var(--dim); } .field .themes { margin-top:10px; }
+dialog :is(input, select, #cancel) { background:var(--bg); } dialog :is(input, select) { width:100%; }
+dl { display:grid; grid-template-columns:auto 1fr; gap:4px 18px; margin:0 0 24px; font-size:15px; color:var(--dim); } dt { color:var(--text); font-weight:600; } dd { margin:0; }
+
+@media (hover:none) { dl { display:none; } .star { opacity:1; } .shelf header .icon { display:none; } }
+@media (max-width:1100px) { body.guide .wide { display:none; } }
+@media (max-width:820px) {
+  #browser { display:flex; flex-direction:column; }
+  #side { order:1; display:block; padding:2px 16px 12px; background:none; } :is(#brand, #side .themes, #groups small) { display:none; }
+  #groups { flex-direction:row; gap:7px; overflow:auto hidden; scrollbar-width:none; }
+  #groups button { min-height:34px; padding:2px 14px 0; border-radius:17px; } #groups button[aria-pressed=false] { background:var(--surface); }
+  .tools { flex-wrap:wrap; padding:14px 16px 10px; } .find { flex:1 0 calc(100% - 60px); order:-2; } #settingsBtn { order:-1; } #country { flex:1; width:auto; }
+  #wall { order:2; flex:1; padding:6px 16px 260px; }
+  .hero { min-height:210px; padding:22px; margin-bottom:26px; } .hero h1 { font-size:31px; } .hero p { font-size:16px; margin-bottom:16px; } .hero .plate { display:none; }
+  .shelf .tiles { margin:0 -16px; padding:6px 16px 8px; gap:12px; scroll-padding:16px; } .shelf li { flex-basis:148px; }
+  #list { grid-template-columns:repeat(auto-fill, minmax(142px, 1fr)); gap:18px 12px; }
+  body:not(.watch) #stage { inset:auto 12px 12px; width:auto; }
+  #back { left:14px; top:14px; } #panel { padding:80px 14px 16px; } #title { font-size:26px; } #volume, .wide { display:none; } .gap { flex:1 0 100%; }
+  body.watch #browser { inset:56.25vw 0 0; width:auto; } body.watch.guide #stage { inset:0 0 auto; height:56.25vw; }
+  body.watch.guide :is(#title, #facts, #seek, #prev, #next, #fav, #full, #back, #guideBtn) { display:none; }
+  body.watch.guide #panel { padding:30px 14px 10px; } body.watch.guide #message { inset:0; } body.watch.guide #message .plate { display:none; }
+}
+@media (max-height:480px) {   /* a phone on its side */
+  #volume, .wide { display:none; } #panel { padding:70px 22px 14px; } #title { font-size:25px; } #facts { margin-bottom:8px; font-size:15px; } .gap { flex:1; }
+  body:not(.watch) #stage { width:230px; } .hero { min-height:0; padding:20px 26px; } .hero h1 { font-size:30px; } .hero .plate { width:170px; }
+  #message .plate { width:130px; } #message { gap:14px; } #messageText { font-size:18px; } dialog { padding:20px; }
+}
+@media (prefers-reduced-motion:reduce) { *, *::before { transition:none !important; } #loading i { width:100%; animation:none; opacity:.6; } }
+/* Room for the notch and the home bar */
+:root { --top:env(safe-area-inset-top, 0px); --foot:env(safe-area-inset-bottom, 0px); --left:env(safe-area-inset-left, 0px); --right:env(safe-area-inset-right, 0px); }
+#browser { padding:var(--top) var(--right) 0 var(--left); }
+#back { margin:var(--top) 0 0 var(--left); } #toast, #unmute { margin:var(--top) var(--right) 0 0; }
+#panel { padding-left:calc(16px + var(--left)); padding-right:calc(16px + var(--right)); padding-bottom:calc(14px + var(--foot)); }
+body:not(.watch) #stage { margin:0 var(--right) var(--foot) 0; }
+body.watch.guide #browser { padding-top:0; }
+@media (max-width:820px) { body.watch.guide :is(#pip, #cast, .gap) { display:none; } }
+.q.vlcTag { right:auto; left:7px; }
+#hint { display:flex; align-items:center; gap:12px; margin:0 0 18px; padding:13px 8px 13px 16px; border-radius:12px; background:var(--surface); font-size:15px; } #hint span { flex:1; } #hint .icon { background:none; }
+</style>
+</head>
+<body>
+<svg hidden>
+  <symbol id="i-tv" viewBox="0 0 24 24"><rect x="3" y="6.500" width="18" height="12.500" rx="2.500"/><path d="m8.500 2.500 3.500 4 3.500-4"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m10 6 6 6-6 6"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6.500" y="2.500" width="11" height="19" rx="2.500"/><path d="M11 18.500h2"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 7h9m5 0h2M4 17h2m5 0h9"/><circle cx="15.5" cy="7" r="2.5"/><circle cx="8.5" cy="17" r="2.5"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3.5 2.6 5.4 5.9.8-4.300 4.100 1.050 5.900L12 16.900l-5.250 2.800 1.050-5.900L3.500 9.700l5.900-.8z"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="currentColor"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8.500 5v14M15.500 5v14" stroke-width="3.500"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500zM15.500 9a4.200 4.200 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11"/></symbol>
+  <symbol id="i-muted" viewBox="0 0 24 24"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500zM16 9.500l5 5m0-5-5 5"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-guide" viewBox="0 0 24 24"><path d="M4 6h4M4 12h4M4 18h4M12 6h8M12 12h8M12 18h8"/></symbol>
+  <symbol id="i-cast" viewBox="0 0 24 24"><path d="M6 17H4.500A1.500 1.500 0 0 1 3 15.500v-9A1.500 1.500 0 0 1 4.500 5h15A1.500 1.500 0 0 1 21 6.500v9a1.500 1.500 0 0 1-1.500 1.500H18"/><path d="m12 14 5 6H7z" fill="currentColor"/></symbol>
+  <symbol id="i-pip" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1.500"/><path d="M12.500 12.500h5v3.500h-5z" fill="currentColor"/></symbol>
+  <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4.500h5M20 9V4.500h-5M4 15v4.500h5M20 15v4.500h-5"/></symbol>
+</svg>
+
+<section id="browser" aria-label="Channels">
+  <div id="side">
+    <div id="brand"><svg class="i"><use href="#i-tv"/></svg>IPTV Player</div>
+    <div id="groups" role="group" aria-label="Category"></div>
+    <div class="themes" role="group" aria-label="Colour"></div>
+  </div>
+  <div class="tools">
+    <div class="find"><svg class="i"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Search channels" aria-label="Search channels"></div>
+    <select id="country" aria-label="Country"></select>
+    <button id="hd" aria-pressed="false">HD only</button>
+    <button class="icon" id="settingsBtn" aria-label="Settings" title="Settings"><svg class="i"><use href="#i-gear"/></svg></button>
+    <button class="icon" id="closeGuide" aria-label="Close guide" title="Close guide"><svg class="i"><use href="#i-close"/></svg></button>
+  </div>
+  <div id="wall">
+    <div id="hint" hidden><span>For full screen, tap Share, then Add to Home Screen.</span><button class="icon" id="hintOff" aria-label="Close tip"><svg class="i"><use href="#i-close"/></svg></button></div>
+    <div id="home"></div>
+    <h1 id="heading" role="status">Loading channels&hellip;</h1>
+    <ul class="tiles" id="list"></ul>
+    <div id="empty" hidden></div>
+  </div>
+</section>
+
+<section id="stage" aria-label="Player" hidden>
+  <video id="video" playsinline x-webkit-airplay="allow"></video>
+  <div id="cover"></div>
+  <div id="message">
+    <div id="coverPlate"></div>
+    <p id="messageText" role="status"></p>
+    <div id="loading"><i></i></div>
+    <div id="failed" hidden>
+      <button id="skip">Try next channel</button>
+      <a class="btn vlc" id="vlcMain">Open in VLC</a>
+    </div>
+  </div>
+  <button id="back"><svg class="i"><use href="#i-back"/></svg>All channels</button>
+  <div id="panel">
+    <h1 id="title"></h1>
+    <div id="facts"></div>
+    <input type="range" id="seek" min="0" step="1" aria-label="Position" hidden>
+    <div class="keys">
+      <button class="icon playPause"></button>
+      <button class="icon" id="mute"></button>
+      <input type="range" id="volume" min="0" max="1" step="0.05" aria-label="Volume">
+      <label id="audioField" hidden>Audio <select id="audio"></select></label>
+      <span class="gap"></span>
+      <button class="icon" id="prev" aria-label="Previous channel" title="Previous channel"><svg class="i"><use href="#i-prev"/></svg></button>
+      <button class="icon" id="next" aria-label="Next channel" title="Next channel"><svg class="i"><use href="#i-next"/></svg></button>
+      <button id="guideBtn" aria-pressed="false"><svg class="i"><use href="#i-guide"/></svg>Guide</button>
+      <button class="icon" id="fav" title="Favourite"><svg class="i starry"><use href="#i-star"/></svg></button>
+      <button class="icon" id="cast" aria-label="AirPlay" title="AirPlay" hidden><svg class="i"><use href="#i-cast"/></svg></button>
+      <button class="icon" id="pip" aria-label="Pop out" title="Pop out"><svg class="i"><use href="#i-pip"/></svg></button>
+      <button class="icon" id="full" aria-label="Full screen" title="Full screen"><svg class="i"><use href="#i-full"/></svg></button>
+    </div>
+  </div>
+  <button class="main" id="unmute" hidden><svg class="i"><use href="#i-sound"/></svg>Turn sound on</button>
+  <div id="toast" role="status" hidden></div>
+  <div id="mini">
+    <button id="expand"><span id="miniTitle"></span></button>
+    <button class="icon playPause"></button>
+    <button class="icon" id="off" aria-label="Turn off" title="Turn off"><svg class="i"><use href="#i-close"/></svg></button>
+  </div>
+</section>
+
+<dialog id="settings" aria-labelledby="settingsTitle">
+  <form method="dialog" id="settingsForm">
+    <h2 id="settingsTitle">Settings</h2>
+    <label>Preferred audio<small>Channels with several languages start in this one.</small><select id="lang"></select></label>
+    <label>Playlist address<small>Any M3U playlist. Clear it to go back to the original.</small><input id="address" spellcheck="false"></label>
+    <div class="field">Colour<div class="themes" role="group" aria-label="Colour"></div></div>
+    <dl><dt>Up, Down</dt><dd>Change channel</dd><dt>Left, Right</dt><dd>Volume</dd><dt>Space</dt><dd>Pause</dd><dt>G</dt><dd>Guide</dd><dt>F</dt><dd>Full screen</dd><dt>M</dt><dd>Mute</dd><dt>Esc</dt><dd>Back to all channels</dd></dl>
+    <div class="keys"><button class="main">Save</button><button type="button" id="cancel">Cancel</button></div>
+  </form>
+</dialog>
+
+<script>
+const DEFAULT = "https://iptv-org.github.io/iptv/index.m3u", FAVS = "\u2605";
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const icon = name => { const s = el("span"); s.innerHTML = '<svg class="i"><use href="#i-' + name + '"/></svg>'; return s.firstChild; };
+const video = $("video"), list = $("list"), wall = $("wall"), stage = $("stage"), body = document.body;
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+let all = [], view = [], shown = 0, current = null;
+let preferred = store.get("lang", "tel"), picked = "", startTimer;
+let group = store.get("group", ""), hdOnly = store.get("hd", false);
+const ALL = "*", THEMES = { midnight: "Midnight", graphite: "Graphite", emerald: "Emerald", daylight: "Daylight" };
+const TINTS = ["#2463c9", "#0f8577", "#c4500f", "#6741c9", "#b3265a", "#2d7d3f", "#96690a", "#41617f"];   // tiles without a logo
+const favs = new Set(store.get("favs", []));
+
+const regions = new Intl.DisplayNames(["en"], { type: "region" });
+function countryName(code) {
+  try { return regions.of(code === "uk" ? "GB" : code.toUpperCase()); } catch { return code.toUpperCase(); }
+}
+const languages = new Intl.DisplayNames(["en"], { type: "language", fallback: "none" });
+function languageName(code) {
+  try { return code && code !== "und" ? languages.of(code) || "" : ""; } catch { return ""; }
+}
+// A secure page may only play secure streams. The rest open in the VLC app.
+const needsVlc = c => location.protocol === "https:" && c.url.startsWith("http:");
+
+/* ---- Colour ---- */
+function setTheme(name) {
+  document.documentElement.dataset.theme = name;
+  store.set("theme", name);
+  for (const box of document.querySelectorAll(".themes")) box.replaceChildren(...Object.entries(THEMES).map(([key, label]) => {
+    const b = el("button"); b.type = "button"; b.dataset.theme = key; b.title = label;
+    b.style.setProperty("--ring", "currentColor");
+    b.setAttribute("aria-label", label); b.setAttribute("aria-pressed", key === name);
+    b.onclick = () => setTheme(key);
+    return b;
+  }));
+}
+setTheme(THEMES[store.get("theme")] ? store.get("theme") : "midnight");
+
+/* ---- Channel wall ---- */
+// "Discovery Channel (576p) [Not 24/7]" becomes a clean title, a quality and a note
+function tidy(c) {
+  const size = c.name.match(/\((\d{3,4})[pi]\)/);
+  const notes = [...c.name.matchAll(/\[([^\]]+)\]/g)].map(m => m[1]);
+  c.height = size ? +size[1] : 0;
+  c.title = c.name.replace(/\s*(\(\d{3,4}[pi]\)|\[[^\]]+\])/g, "").trim() || c.name;
+  c.groups = c.groups.filter(g => g !== "Undefined");
+  c.place = c.country ? countryName(c.country) : "";
+  c.vlc = needsVlc(c);
+  c.note = c.vlc ? "Opens in VLC" : notes.includes("Geo-blocked") ? "May be blocked here" : notes.includes("Not 24/7") ? "Not always on" : "";
+  c.find = (c.title + " " + c.place).toLowerCase();
+  return c;
+}
+
+/* ---- Reading the playlist ---- */
+function parse(text) {
+  const channels = []; let c = null;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("#EXTINF")) {
+      const attrs = {};
+      const rest = line.replace(/([\w-]+)="([^"]*)"/g, (_, key, value) => { attrs[key] = value; return ""; });
+      const id = attrs["tvg-id"] || "";
+      c = { name: rest.slice(rest.indexOf(",") + 1).trim() || attrs["tvg-name"] || "Unnamed channel", logo: (attrs["tvg-logo"] || "").replace(/^http:/, location.protocol === "https:" ? "https:" : "http:"),
+        groups: (attrs["group-title"] || "").split(";").map(g => g.trim()).filter(Boolean), country: id.match(/\.([a-z]{2})(?:@|$)/)?.[1] || "" };
+    } else if (line && !line.startsWith("#") && c) {
+      if (/^https?:\/\//.test(line)) channels.push({ ...c, url: line });
+      c = null;
+    }
+  }
+  return channels;
+}
+
+// The last copy is kept on the phone, so the app opens at once and refreshes behind the scenes.
+const saved = { async open() { try { return await caches.open("playlist"); } catch { return null; } } };
+let loading = 0;
+async function load(address) {
+  const mine = ++loading;
+  $("heading").textContent = "Loading channels\u2026";
+  $("empty").hidden = true; list.replaceChildren(); body.classList.remove("home");
+  store.set("playlist", address);
+  const box = await saved.open(), key = "https://playlist.local/" + encodeURIComponent(address);
+  const old = await box?.match(key).then(r => r?.text()).catch(() => "");
+  if (mine !== loading) return;
+  if (old) show(parse(old));
+  try {
+    const res = await fetch(address);
+    if (!res.ok) throw new Error("The playlist's website answered with error " + res.status + ".");
+    const text = await res.text(), channels = parse(text);
+    if (mine !== loading) return;
+    if (!channels.length) throw new Error("There are no channels at that address. Check that it's an M3U playlist.");
+    box?.put(key, new Response(text)).catch(() => {});
+    if (!old) show(channels);
+    else if (text !== old) fresh = channels;   // shown next time you're back on the wall
+  } catch (e) {
+    if (mine !== loading || old) return;
+    $("heading").textContent = "Couldn't load the channels";
+    nothing(e instanceof TypeError ? "Check your internet connection. If you changed the playlist address, that website may not allow other pages to read it." : e.message, "Try again", () => load(address));
+  }
+}
+let fresh = null;
+function show(channels) {
+  fresh = null;
+  all = channels.map(tidy);
+  const codes = [...new Set(all.map(c => c.country).filter(Boolean))].map(c => [c, countryName(c)]).sort((a, b) => a[1].localeCompare(b[1]));
+  $("country").replaceChildren(new Option("All countries", ""), ...codes.map(([v, t]) => new Option(t, v)));
+  $("country").value = store.get("country", "in");
+  if ($("country").selectedIndex < 0) $("country").value = "";
+  filter();
+}
+
+function nothing(text, label, run) {
+  const b = el("button", "main", label); b.onclick = run;
+  $("empty").replaceChildren(text, ...(label ? [b] : []));
+  $("empty").hidden = false;
+}
+
+function drawGroups() {
+  const here = all.filter(c => !$("country").value || c.country === $("country").value), count = {};
+  for (const c of here) for (const g of c.groups) count[g] = (count[g] || 0) + 1;
+  if (group && group !== FAVS && group !== ALL && !count[group]) group = "";
+  const names = Object.keys(count).sort((a, b) => count[b] - count[a]), watch = body.classList.contains("watch");
+  $("groups").replaceChildren(...[["", "Home"], [FAVS, "Favourites", favs.size], [ALL, "All channels", here.length], ...names.map(n => [n, n, count[n]])].map(([value, label, n]) => {
+    const b = el("button", value ? "" : "homeItem", label);
+    if (n) b.append(el("small", "", n.toLocaleString()));
+    b.setAttribute("aria-pressed", value === group || (watch && !group && value === ALL));
+    b.onclick = () => { group = value; store.set("group", group); if (!watch) $("search").value = ""; filter(); };
+    return b;
+  }));
+  $("groups").querySelector("[aria-pressed=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function filter() {
+  const words = $("search").value.toLowerCase().split(/\s+/).filter(Boolean), country = $("country").value;
+  const place = country ? countryName(country) : "";
+  const fits = c => (!hdOnly || c.height >= 720) && (group === FAVS ? favs.has(c.url) : !group || group === ALL || c.groups.includes(group)) && words.every(w => c.find.includes(w));
+  drawGroups();
+  $("hd").setAttribute("aria-pressed", hdOnly);
+  // Favourites come from everywhere, whatever country is chosen
+  view = all.filter(c => (!country || group === FAVS || c.country === country) && fits(c));
+  const title = words.length ? "Results" : group === FAVS ? "Favourites" : [group === ALL ? "" : group, place].filter(Boolean).join(" from ") || "All channels";
+  $("heading").replaceChildren(title, el("span", "", view.length.toLocaleString() + (view.length === 1 ? " channel" : " channels")));
+  $("empty").hidden = true;
+  if (!view.length) {
+    const wider = country && all.some(fits);
+    if (group === FAVS && !favs.size) nothing("Click the star on a channel to keep it here.");
+    else if (wider) nothing("Nothing here from " + place + ".", "Search all countries", () => { $("country").value = ""; store.set("country", ""); filter(); });
+    else nothing("No channel matches. Try a shorter search" + (hdOnly ? ", or turn off HD only." : "."), "Clear filters", () => { $("search").value = ""; group = ""; hdOnly = false; store.set("group", ""); store.set("hd", false); filter(); });
+  }
+  list.replaceChildren(); wall.scrollTop = 0; shown = 0;
+  more();
+  body.classList.toggle("home", !group && !words.length && view.length > 0);
+  drawHome();
+}
+
+/* ---- Home: a banner for the last channel, then rows ---- */
+function drawHome() {
+  if (!body.classList.contains("home")) return $("home").replaceChildren();
+  const recent = store.get("recent", []).map(u => all.find(c => c.url === u)).filter(Boolean);
+  // Rows lead with channels that have a logo and a sharper picture
+  const nice = channels => [...channels].sort((a, b) => a.vlc - b.vlc || !!b.logo - !!a.logo || b.height - a.height);
+  const speaks = languageName(preferred), own = speaks ? nice(view.filter(c => c.title.includes(speaks))) : [];
+  const count = {};
+  for (const c of view) for (const g of c.groups) count[g] = (count[g] || 0) + 1;
+  const names = Object.keys(count).filter(g => count[g] >= 4).sort((a, b) => count[b] - count[a]).slice(0, 9);
+  const mine = all.filter(c => favs.has(c.url));
+  const first = recent[0] || mine[0] || own[0] || nice(view)[0];
+  const out = [hero(first, !!recent[0])];
+  if (recent.length > 1) out.push(shelf("Watch again", recent.slice(1)));
+  if (mine.length) out.push(shelf("Favourites", mine, FAVS));
+  if (own.length > 3) out.push(shelf("In " + speaks, own, "", speaks));
+  for (const g of names) out.push(shelf(g, nice(view.filter(c => c.groups.includes(g))), g));
+  if (!names.length) out.push(shelf("All channels", nice(view), ALL));
+  $("home").replaceChildren(...out);
+}
+
+function hero(c, last) {
+  const box = el("section", "hero"); box.style.setProperty("--tint", tint(c));
+  const words = el("div"), go = el("button", "main", last ? "Watch again" : "Watch");
+  go.prepend(icon("play")); go.onclick = () => play(c);
+  words.append(el("h1", "", c.title), el("p", "", [last ? "Last watched" : c.groups[0], c.place, c.height ? c.height + "p" : ""].filter(Boolean).join(", ")), go);
+  if (c.logo) box.append(glow(c));
+  box.append(words, plateFor(c));
+  return box;
+}
+
+function shelf(title, channels, target, search) {
+  const box = el("section", "shelf"), head = el("header"), ul = el("ul", "tiles");
+  head.append(el("h2", "", title));
+  if (channels.length > 20 || (target && channels.length > 6)) {
+    const more = el("button", "", "See all " + channels.length.toLocaleString());
+    more.onclick = () => { if (search) $("search").value = search; else { group = target; store.set("group", group); } filter(); };
+    head.append(more);
+  }
+  ul.append(...channels.slice(0, 20).map(tile));
+  if (channels.length > 5) for (const [name, label, by] of [["left", "Back", -1], ["right", "More", 1]]) {
+    const b = el("button", "icon"); b.append(icon(name));
+    b.setAttribute("aria-label", label + ", " + title);
+    b.onclick = () => ul.scrollBy({ left: by * ul.clientWidth * .8, behavior: "smooth" });
+    head.append(b);
+  }
+  box.append(head, ul);
+  return box;
+}
+
+function glow(c) { const g = el("img", "glow"); g.alt = ""; g.loading = "lazy"; g.src = c.logo; g.onerror = () => g.remove(); return g; }
+
+const tint = c => TINTS[[...c.title].reduce((n, ch) => (n * 31 + ch.codePointAt(0)) >>> 0, 7) % TINTS.length];
+
+// A channel's logo on a card lit by its own colours, or its initials
+function plateFor(c) {
+  const plate = el("span", "plate");
+  plate.style.setProperty("--tint", tint(c));
+  const mono = el("span", "mono", c.title.replace(/[^\p{L}\p{N} ]/gu, "").split(" ").filter(Boolean).map(w => [...w][0]).join("").slice(0, 3));
+  plate.append(mono);
+  if (c.logo) {
+    const img = el("img"); img.alt = ""; img.loading = "lazy"; img.src = c.logo;
+    img.onload = () => { mono.remove(); plate.classList.add("logo"); plate.prepend(glow(c)); };
+    img.onerror = () => img.remove();
+    plate.append(img);
+  }
+  return plate;
+}
+
+function more() {
+  const batch = view.slice(shown, shown + 80);
+  shown += batch.length;
+  list.append(...batch.map(tile));
+}
+
+function tile(c) {
+  const li = el("li"), pick = el("button", "pick"), plate = plateFor(c), small = el("small");
+  li.channel = c;
+  if (c.height) plate.append(el("span", "q", c.height + "p"));
+  pick.append(plate, el("b", "", c.title), small);
+  pick.onclick = () => c === current && !$("message").classList.contains("bad") ? setMode(true) : play(c);
+  const star = el("button", "star"); star.append(icon("star")); star.firstChild.classList.add("starry");
+  star.onclick = () => favourite(c);
+  li.append(pick, star);
+  dress(li);
+  return li;
+}
+
+function dress(li) {
+  const c = li.channel, on = c === current, star = li.querySelector(".star");
+  li.classList.toggle("on", on);
+  li.querySelector("small").textContent = on ? "On now" : c.note || ($("country").value && group !== FAVS ? c.groups.join(", ") : c.place);
+  star.setAttribute("aria-pressed", favs.has(c.url));
+  star.setAttribute("aria-label", "Favourite " + c.title);
+}
+function dressAll() {
+  for (const li of document.querySelectorAll(".tiles li")) dress(li);
+  $("fav").setAttribute("aria-pressed", !!current && favs.has(current.url));
+  $("fav").setAttribute("aria-label", "Favourite");
+}
+function favourite(c) {
+  favs.has(c.url) ? favs.delete(c.url) : favs.add(c.url);
+  store.set("favs", [...favs]);
+  dressAll(); drawGroups();
+}
+
+/* ---- Watching, browsing, guide ---- */
+function setMode(watch, fromHistory) {
+  if (watch === body.classList.contains("watch")) return;
+  body.classList.toggle("watch", watch);
+  if (!watch) { setGuide(false); fresh ? show(fresh) : drawHome(); if (document.fullscreenElement) document.exitFullscreen(); }
+  drawGroups();
+  if (!fromHistory) watch ? history.pushState({ watch: true }, "") : history.back();
+  rest();
+}
+function setGuide(open) {
+  body.classList.toggle("guide", open);
+  $("guideBtn").setAttribute("aria-pressed", open);
+  if (open) list.querySelector(".on")?.scrollIntoView({ block: "center" });
+}
+history.replaceState(null, "");
+addEventListener("popstate", e => { if (e.state?.watch && !current) return history.back(); setMode(!!e.state?.watch, true); });
+$("back").onclick = () => setMode(false);
+$("expand").onclick = () => setMode(true);
+$("guideBtn").onclick = () => setGuide(!body.classList.contains("guide"));
+$("closeGuide").onclick = () => setGuide(false);
+
+// While a channel plays, its name and the controls show only when the mouse moves over the picture.
+let idleTimer, lastSpot = "";
+function rest() {
+  clearTimeout(idleTimer);
+  if (!video.paused && !stage.querySelector("#panel :focus-visible, #panel select:focus")) stage.classList.add("idle");
+}
+function wake() {
+  stage.classList.remove("idle");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(rest, 3000);
+}
+stage.addEventListener("pointermove", e => {
+  const spot = e.clientX + "," + e.clientY;   // the page moving under a still mouse isn't a hover
+  if (spot !== lastSpot) { lastSpot = spot; wake(); }
+});
+addEventListener("pointermove", e => { lastSpot = e.clientX + "," + e.clientY; });
+stage.addEventListener("pointerleave", e => { if (e.pointerType !== "touch") rest(); });
+stage.addEventListener("focusin", e => { if (e.target.matches(":focus-visible")) wake(); });
+let revealed = false;   // a first tap on a touch screen shows the controls instead of pausing
+stage.addEventListener("pointerdown", e => { revealed = e.pointerType === "touch" && stage.classList.contains("idle"); wake(); }, true);
+
+let toastTimer;
+function toast(text) {
+  $("toast").textContent = text; $("toast").hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { $("toast").hidden = true; }, 1200);
+}
+
+// Text over the channel's card. No text reveals the picture.
+function say(text, failed = false, best = "skip") {
+  stage.classList.toggle("open", !text);
+  $("message").hidden = !text;
+  $("message").classList.toggle("bad", failed);
+  $("messageText").textContent = text || "";
+  $("loading").hidden = failed;
+  $("failed").hidden = !failed;
+  $("vlcMain").classList.toggle("main", best === "vlc");
+  $("skip").classList.toggle("main", best === "skip");
+}
+
+function stop() {
+  clearTimeout(startTimer);
+  video.removeAttribute("src"); video.load();
+  $("seek").hidden = true;
+  showAudio(); showPlay();
+}
+$("off").onclick = () => {
+  stop();
+  current = null; stage.hidden = true; document.title = "IPTV Player"; dressAll();
+};
+
+/* ---- Audio language ---- */
+// Safari lists a stream's languages itself
+const tracksNow = () => [...(video.audioTracks || [])];
+const trackName = (t, i) => languageName(t.language) || t.label || "Track " + (i + 1);
+
+function useTrack(track) {
+  for (const t of tracksNow()) if (t !== track) t.enabled = false;
+  if (!track.enabled) track.enabled = true;
+}
+
+// Choose the language picked for this channel, or else the preferred one, if the stream has it.
+let choosing;
+function chooseAudio() {
+  clearTimeout(choosing);
+  choosing = setTimeout(() => {
+    const tracks = tracksNow(), want = languageName(picked || preferred).toLowerCase();
+    const match = want && tracks.find((t, i) => trackName(t, i).toLowerCase().includes(want));
+    if (match && !match.enabled) useTrack(match);
+    showAudio();
+  }, 60);   // tracks arrive one by one
+}
+video.audioTracks?.addEventListener("addtrack", chooseAudio);
+video.audioTracks?.addEventListener("removetrack", showAudio);
+video.audioTracks?.addEventListener("change", showAudio);
+video.addEventListener("loadedmetadata", chooseAudio);
+
+function showAudio() {
+  const tracks = tracksNow();
+  $("audioField").hidden = tracks.length < 2;
+  const names = tracks.map(trackName);
+  $("audio").replaceChildren(...tracks.map((t, i) => {
+    const copy = names.slice(0, i).filter(n => n === names[i]).length;
+    return new Option(names[i] + (copy ? " " + (copy + 1) : ""), i);
+  }));
+  $("audio").value = tracks.findIndex(t => t.enabled);
+}
+
+$("audio").onchange = () => {
+  const track = tracksNow()[+$("audio").value];
+  if (track) { useTrack(track); picked = track.language || ""; }
+  $("audio").blur();
+};
+
+/* ---- Picture ---- */
+function showFacts() {
+  const c = current, h = video.videoHeight;
+  if (!c) return;
+  const facts = [c.place, c.groups.join(", ")].filter(Boolean).map(t => el("span", "", t));
+  if (h) facts.push(el("span", h >= 700 ? "hd" : "", h + "p " + (h >= 1000 ? "Full HD" : h >= 700 ? "HD" : "standard definition")));
+  $("facts").replaceChildren(...facts);
+}
+video.addEventListener("resize", showFacts);
+
+/* ---- Playing ---- */
+function play(c) {
+  stop();
+  current = c; picked = "";
+  stage.hidden = false;
+  setMode(true);
+  $("title").textContent = $("miniTitle").textContent = c.title;
+  document.title = c.title + " - IPTV Player";
+  $("cover").replaceChildren(...(c.logo ? [glow(c)] : []));
+  $("cover").style.setProperty("--tint", tint(c));
+  $("coverPlate").replaceChildren(plateFor(c));
+  showFacts(); dressAll();
+  $("vlcMain").href = "vlc-x-callback://x-callback-url/stream?url=" + encodeURIComponent(c.url);
+  if (c.vlc) return say(c.title + " uses an older, unsecured address that Safari won't play here. The free VLC app can play it.", true, "vlc");
+  if (!video.canPlayType("application/vnd.apple.mpegurl")) return say("This browser can't play live channels by itself. Open this page in Safari on your iPhone.", true, "vlc");
+  say("Connecting to " + c.title);
+  startTimer = setTimeout(() => { if (!$("message").hidden && $("failed").hidden) fail(c); }, 25000);
+  video.src = c.url;
+  begin();
+}
+
+function fail(c) {
+  if (current !== c) return;
+  stop();
+  say(c.title + " isn't playing. It may be offline, or blocked in your region.", true);
+}
+
+function begin() {
+  video.play().catch(e => {
+    if (e.name !== "NotAllowedError") return;
+    video.muted = true;   // some browsers only allow a silent start
+    $("unmute").hidden = false;
+    video.play().catch(() => {});
+  });
+}
+
+video.addEventListener("error", () => { if (current && video.getAttribute("src")) fail(current); });
+video.addEventListener("playing", () => {
+  const c = current;
+  if (!c) return;
+  say(""); rest();
+  store.set("recent", [c.url, ...store.get("recent", []).filter(u => u !== c.url)].slice(0, 13));
+});
+
+function step(by) {
+  if (!view.length) return;
+  const at = view.indexOf(current);
+  const i = at < 0 ? 0 : (at + by + view.length) % view.length;
+  while (shown <= i) more();
+  play(view[i]);
+  if (body.classList.contains("guide")) list.children[i].scrollIntoView({ block: "nearest" });
+}
+
+/* ---- Controls ---- */
+function setButton(b, name, label) { b.replaceChildren(icon(name)); b.setAttribute("aria-label", label); b.title = label; }
+function showPlay() { for (const b of document.querySelectorAll(".playPause")) setButton(b, video.paused ? "play" : "pause", video.paused ? "Play" : "Pause"); }
+function showVolume() {
+  setButton($("mute"), video.muted || !video.volume ? "muted" : "sound", video.muted ? "Turn sound on" : "Mute");
+  $("volume").value = video.muted ? 0 : video.volume;
+  store.set("volume", video.volume);
+  if (!video.muted) $("unmute").hidden = true;
+}
+const toggle = () => { if ($("message").hidden) video.paused ? video.play() : video.pause(); };
+const setVolume = v => { video.muted = false; video.volume = Math.min(1, Math.max(0, v)); };
+function fullScreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  else video.webkitEnterFullscreen?.();   // iPhone
+}
+video.volume = store.get("volume", 1);
+video.addEventListener("play", showPlay); video.addEventListener("pause", () => { showPlay(); stage.classList.remove("idle"); }); video.addEventListener("volumechange", showVolume);
+video.addEventListener("timeupdate", () => {
+  const recorded = isFinite(video.duration) && video.duration > 0 && video.duration < 1e6;
+  $("seek").hidden = !recorded;
+  if (recorded && document.activeElement !== $("seek")) { $("seek").max = video.duration; $("seek").value = video.currentTime; }
+});
+$("seek").onchange = () => { video.currentTime = $("seek").value; $("seek").blur(); };
+for (const b of document.querySelectorAll(".playPause")) b.onclick = toggle;
+$("mute").onclick = () => { video.muted = !video.muted; };
+$("volume").oninput = () => setVolume(+$("volume").value);
+$("prev").onclick = () => step(-1);
+$("next").onclick = $("skip").onclick = () => step(1);
+$("fav").onclick = () => favourite(current);
+$("full").onclick = fullScreen;
+$("pip").hidden = !document.pictureInPictureEnabled;
+if (window.WebKitPlaybackTargetAvailabilityEvent) {
+  video.addEventListener("webkitplaybacktargetavailabilitychanged", e => { $("cast").hidden = e.availability !== "available"; });
+  $("cast").onclick = () => video.webkitShowPlaybackTargetPicker();
+}
+$("pip").onclick = () => (document.pictureInPictureElement ? document.exitPictureInPicture() : video.requestPictureInPicture()).catch(() => {});
+video.onclick = () => revealed ? revealed = false : toggle(); video.ondblclick = fullScreen;
+showPlay(); showVolume();
+
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || $("settings").open) return;
+  const watch = body.classList.contains("watch"), k = e.key.toLowerCase();
+  if (k === "escape" && watch) return body.classList.contains("guide") ? setGuide(false) : setMode(false);
+  if (e.target.matches("input, select")) return;
+  if (k === "/") { if (watch) setGuide(true); $("search").focus(); }
+  else if (k === "m" && current) { video.muted = !video.muted; toast(video.muted ? "Muted" : "Sound on"); }
+  else if (!watch) return;
+  else if (k === "arrowup" || k === "pageup") step(-1);
+  else if (k === "arrowdown" || k === "pagedown") step(1);
+  else if (k === "arrowleft" || k === "arrowright") { setVolume((video.muted ? 0 : video.volume) + (k === "arrowleft" ? -.1 : .1)); toast("Volume " + Math.round(video.volume * 100) + "%"); }
+  else if (k === " " && !e.target.matches("button:focus-visible, a")) toggle();
+  else if (k === "f") fullScreen();
+  else if (k === "g") setGuide(!body.classList.contains("guide"));
+  else return;
+  e.preventDefault();
+});
+
+wall.addEventListener("scroll", () => {
+  if (list.offsetParent && wall.scrollTop + wall.clientHeight > wall.scrollHeight - 900 && shown < view.length) more();
+});
+let typing;
+$("search").oninput = () => { clearTimeout(typing); typing = setTimeout(filter, 120); };
+$("country").onchange = () => { store.set("country", $("country").value); filter(); };
+$("hd").onclick = () => { hdOnly = !hdOnly; store.set("hd", hdOnly); filter(); };
+
+$("unmute").onclick = () => { video.muted = false; };
+$("hint").hidden = !/iPhone|iPad/.test(navigator.userAgent) || navigator.standalone || store.get("hintOff", false);
+$("hintOff").onclick = () => { store.set("hintOff", true); $("hint").hidden = true; };
+
+/* ---- Settings ---- */
+$("lang").replaceChildren(...["tel", "hin", "eng", "tam", "kan", "mal", "mar", "ben", "guj", "pan", "urd"]
+  .map(code => new Option(languageName(code), code)), new Option("Channel's own choice", ""));
+$("settingsBtn").onclick = () => { $("lang").value = preferred; $("address").value = store.get("playlist", DEFAULT); $("settings").showModal(); };
+$("cancel").onclick = () => $("settings").close();
+$("settingsForm").onsubmit = () => {
+  preferred = $("lang").value; picked = "";
+  store.set("lang", preferred);
+  chooseAudio(); drawHome();
+  const address = $("address").value.trim().replace(/^http:/, location.protocol === "https:" ? "https:" : "http:") || DEFAULT;
+  if (address !== store.get("playlist", DEFAULT)) load(address);
+};
+load(store.get("playlist", DEFAULT));
+</script>
+</body>
+</html>
