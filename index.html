@@ -1,17 +1,1418 @@
-<!doctype html>
+#!/usr/bin/env python3
+"""
+IPTV Player - load an M3U playlist, pick a channel, watch it.
+
+Run:   python iptv_player.py
+Needs: Python 3.8+ and a browser. No packages to install.
+
+The app opens in your browser. A small local server fetches the playlist and
+relays each stream, because most stream servers block direct browser playback.
+
+Dolby (AC-3) sound, which most browsers can't play, is converted while you watch.
+The app offers to fetch the free converter (FFmpeg) the first time it's needed.
+
+"Phone and TV" lets other screens on your Wi-Fi watch through this computer.
+
+Channels with several languages start in your preferred one (Telugu unless you
+change it). "Open in VLC" passes the same choice on to VLC.
+"""
+
+import atexit
+import hashlib
+import html
+import importlib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import site
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
+
+DEFAULT_PLAYLIST = "http://iptv-org.github.io/iptv/index.m3u"
+DEFAULT_USER_AGENT = "VLC/3.0.20 LibVLC/3.0.20"
+PORT = 8642
+TIMEOUT = 15
+CONVERTER_PACKAGE = "imageio-ffmpeg==0.8.2"  # contains FFmpeg
+SETTINGS = Path.home() / ".iptv_player.json"  # remembers the phone link
+
+
+def load_settings():
+    try:
+        saved = json.loads(SETTINGS.read_text())
+        if re.fullmatch(r"[\w-]{20,}", saved["key"]):
+            return {"key": saved["key"], "share": saved.get("share") is True,
+                    "prefs": saved["prefs"] if isinstance(saved.get("prefs"), dict) else {}}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {"key": secrets.token_urlsafe(16), "share": False, "prefs": {}}
+
+
+def save_settings():
+    try:
+        SETTINGS.write_text(json.dumps(settings))
+        SETTINGS.chmod(0o600)
+    except OSError:
+        pass  # the phone link just won't survive a restart
+
+
+settings = load_settings()
+# Stops other websites and devices using the relay
+TOKEN = hashlib.sha256(("page" + settings["key"]).encode()).hexdigest()[:32]
+
+ATTR = re.compile(r'([\w-]+)="([^"]*)"')
+URI_ATTR = re.compile(r'URI="([^"]+)"')
+
+
+# ---------- Playlist ----------
+
+def parse_m3u(text):
+    """Turn M3U text into a list of channel dicts."""
+    channels, current = [], None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF"):
+            attrs = dict(ATTR.findall(line))
+            name = ATTR.sub("", line).partition(",")[2].strip()
+            tvg_id = attrs.get("tvg-id", "")
+            country = re.search(r"\.([a-z]{2})(?:@|$)", tvg_id)
+            current = {
+                "name": name or attrs.get("tvg-name") or "Unnamed channel",
+                "logo": attrs.get("tvg-logo", ""),
+                "groups": [g.strip() for g in attrs.get("group-title", "").split(";") if g.strip()],
+                "country": country.group(1) if country else "",
+                "ua": attrs.get("http-user-agent", ""),
+                "ref": attrs.get("http-referrer", ""),
+            }
+        elif line.startswith("#EXTVLCOPT:") and current:
+            key, _, value = line[len("#EXTVLCOPT:"):].partition("=")
+            if key == "http-user-agent":
+                current["ua"] = value
+            elif key == "http-referrer":
+                current["ref"] = value
+        elif not line.startswith("#") and current:
+            if line.startswith(("http://", "https://")):
+                current["url"] = line
+                channels.append(current)
+            current = None
+    return channels
+
+
+# ---------- Fetching ----------
+
+def is_cert_error(err):
+    return isinstance(getattr(err, "reason", err), ssl.SSLCertVerificationError)
+
+
+def fetch(url, ua="", ref="", byte_range="", allow_bad_cert=False):
+    if urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError("Only http and https addresses are supported")
+    headers = {"User-Agent": ua or DEFAULT_USER_AGENT, "Accept-Encoding": "identity"}
+    if ref:
+        headers["Referer"] = ref
+    if byte_range:
+        headers["Range"] = byte_range
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        return urllib.request.urlopen(request, timeout=TIMEOUT)
+    except urllib.error.URLError as err:
+        # Many public streams have expired certificates. Accept them for video only.
+        if allow_bad_cert and is_cert_error(err):
+            context = ssl._create_unverified_context()
+            return urllib.request.urlopen(request, timeout=TIMEOUT, context=context)
+        raise
+
+
+def relay_url(url, ua, ref):
+    # FFmpeg wants to see a normal file ending, so repeat it at the end
+    ending = re.search(r"\.(m3u8|m4s|mp4|aac|ac3|ec3|vtt|key)$", urlsplit(url).path.lower())
+    return "/relay?" + urlencode({"t": TOKEN, "u": url, "ua": ua, "ref": ref,
+                                  "as": "x." + (ending.group(1) if ending else "ts")})
+
+
+def rewrite_hls(text, base, ua, ref):
+    """Point every address inside an HLS playlist back at the relay."""
+    def relay(address):
+        return relay_url(urljoin(base, address), ua, ref)
+
+    out = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            stripped = URI_ATTR.sub(
+                lambda m: m.group(0) if m.group(1).startswith("data:")
+                else 'URI="%s"' % relay(m.group(1)), stripped)
+        elif stripped:
+            stripped = relay(stripped)
+        out.append(stripped)
+    return "\n".join(out) + "\n"
+
+
+# ---------- Converting Dolby sound ----------
+
+def find_ffmpeg():
+    """FFmpeg from this computer, or the copy the app installed, or None."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        site.addsitedir(site.getusersitepackages())
+        importlib.invalidate_caches()
+        return importlib.import_module("imageio_ffmpeg").get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def install_ffmpeg():
+    command = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", CONVERTER_PACKAGE]
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=900)
+    if result.returncode or not find_ffmpeg():
+        print(result.stdout.decode("utf-8", "replace"))
+        raise RuntimeError("The converter didn't install. The app's window shows why.")
+
+
+class ConvertError(Exception):
+    pass
+
+
+def simplify_master(text, base, ua, ref):
+    """Keep the best picture quality and its audio languages. Returns (playlist, picture address)."""
+    lines = [line.strip() for line in text.splitlines()]
+    best = None
+    for i, line in enumerate(lines):
+        if line.startswith("#EXT-X-STREAM-INF"):
+            address = next((l for l in lines[i + 1:] if l and not l.startswith("#")), None)
+            rate = re.search(r"[:,]BANDWIDTH=(\d+)", line)
+            height = re.search(r"RESOLUTION=\d+x(\d+)", line)
+            height = int(height.group(1)) if height else 0
+            score = (height <= 1080, height, int(rate.group(1)) if rate else 0)
+            if address and (best is None or score > best[0]):
+                best = (score, line, address)
+    if not best:
+        return None, None
+    group = re.search(r'AUDIO="([^"]*)"', best[1])
+    audio = [l for l in lines if group and l.startswith("#EXT-X-MEDIA") and "TYPE=AUDIO" in l
+             and 'GROUP-ID="%s"' % group.group(1) in l]
+    # Leave out subtitles: they aren't converted
+    info = re.sub(r',(SUBTITLES|CLOSED-CAPTIONS|VIDEO)=("[^"]*"|NONE)', "", best[1])
+    playlist = "\n".join(["#EXTM3U"] + audio + [info, best[2]])
+    return rewrite_hls(playlist, base, ua, ref), urljoin(base, best[2])
+
+
+class Conversion:
+    """One channel being converted: FFmpeg reads it through the relay and writes a new stream."""
+
+    STREAM = re.compile(r"Stream #0:(\d+)(?:\[\w+\])?(?:\((\w+)\))?: (Video|Audio): (\w+)(.*)")
+
+    def __init__(self, ffmpeg, origin, url, ua, ref):
+        self.id = secrets.token_hex(8)
+        self.folder = Path(tempfile.mkdtemp(prefix="iptv_player_"))
+        self.process, self.master, self.source, self.stopped = None, "", "", False
+        self.touched = time.monotonic()
+        try:
+            self.start(ffmpeg, origin, url, ua, ref)
+        except BaseException:
+            self.stop()
+            raise
+
+    def start(self, ffmpeg, origin, url, ua, ref):
+        with fetch(url, ua, ref, allow_bad_cert=True) as response:
+            first = response.read(1024)
+            hls = first.lstrip(b"\xef\xbb\xbf \r\n").startswith(b"#EXTM3U")
+            text = (first + response.read()).decode("utf-8-sig", "replace") if hls else ""
+            base = response.geturl()
+        address = origin + relay_url(url, ua, ref)
+        if hls:
+            self.source, picture = simplify_master(text, base, ua, ref)
+            if self.source:
+                address = origin + self.url("source.m3u8")
+                with fetch(picture, ua, ref, allow_bad_cert=True) as response:
+                    text = response.read().decode("utf-8-sig", "replace")
+        recorded = "#EXT-X-ENDLIST" in text
+
+        read = ["-protocol_whitelist", "http,tcp,crypto,data", "-seekable", "0"]
+        if hls:
+            read += ["-http_persistent", "0"]
+        read += ["-i", address]
+        video, audio = self.look(ffmpeg, read)
+
+        command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+        command += (["-re"] if recorded else []) + read + ["-map", "0:%d" % video[0]]
+        for index, _ in audio:
+            command += ["-map", "0:%d" % index]
+        if video[1] in ("h264", "hevc") and not self.interlaced:
+            command += ["-c:v", "copy"]
+        else:
+            command += ["-c:v", "libx264", "-preset", "superfast", "-crf", "19", "-maxrate", "12M", "-bufsize", "24M",
+                        "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*2)"]
+            if self.interlaced:  # TV-style half pictures show as jagged lines in a browser
+                command += ["-vf", "bwdif=mode=send_frame:deint=all"]
+        command += ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000", "-af", "aresample=async=1000",
+                    "-f", "hls", "-hls_time", "2", "-hls_segment_type", "mpegts"]
+        command += (["-hls_list_size", "0", "-hls_playlist_type", "event"] if recorded else
+                    ["-hls_list_size", "12", "-hls_delete_threshold", "6", "-hls_flags", "delete_segments"])
+        streams = ["v:0,agroup:a"] + ["a:%d,agroup:a" % i for i in range(len(audio))]
+        # Run inside the folder: a % in the folder's name would confuse FFmpeg
+        command += ["-var_stream_map", " ".join(streams), "-hls_segment_filename", "%v_%d.ts", "%v.m3u8"]
+        if self.stopped:
+            raise ConvertError("Stopped.")
+        with open(str(self.folder / "log.txt"), "wb") as log:
+            self.process = subprocess.Popen(command, cwd=str(self.folder), stdin=subprocess.DEVNULL,
+                                            stdout=log, stderr=log)
+        lists = [self.folder / ("%d.m3u8" % i) for i in range(len(streams))]
+        deadline = time.monotonic() + 40
+        while not all(f.exists() for f in lists):
+            if self.stopped or self.process.poll() is not None or time.monotonic() > deadline:
+                raise ConvertError("The stream stopped before it could be converted.")
+            time.sleep(0.15)
+
+        out = ["#EXTM3U", "#EXT-X-VERSION:3"]
+        for i, (_, language) in enumerate(audio):
+            out.append('#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Track %d"%s,DEFAULT=%s,AUTOSELECT=YES,URI="%s"' % (
+                i + 1, ',LANGUAGE="%s"' % language if language else "", "NO" if i else "YES",
+                self.url("%d.m3u8" % (i + 1))))
+        out += ['#EXT-X-STREAM-INF:BANDWIDTH=5000000,AUDIO="a"', self.url("0.m3u8")]
+        self.master = "\n".join(out) + "\n"
+
+    def look(self, ffmpeg, read):
+        """Find the picture and every sound track: (index, codec) and [(index, language)]."""
+        self.process = subprocess.Popen([ffmpeg, "-nostdin", "-hide_banner"] + read + [
+            "-map", "0:v:0", "-t", "1.5", "-vf", "idet", "-an", "-f", "null", "-"], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            report = self.process.communicate(timeout=40)[1].decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            raise ConvertError("The stream is too slow to convert right now.")
+        found = {int(m.group(1)): m.groups()[1:]
+                 for m in self.STREAM.finditer(re.split(r"Stream mapping:|Output #0", report)[0])}
+        video = next(((i, f[2]) for i, f in sorted(found.items()) if f[1] == "Video"), None)
+        audio = [(i, f[0] if f[0] != "und" else None) for i, f in sorted(found.items())
+                 if f[1] == "Audio" and " Hz" in f[3]]
+        if any(language for _, language in audio):  # an unlabelled extra is a copy of one of the others
+            audio = [a for a in audio if a[1]]
+        seen = [[int(n) for n in m] for m in re.findall(
+            r"Multi frame detection: TFF:\s*(\d+) BFF:\s*(\d+) Progressive:\s*(\d+)", report)]
+        top, bottom, whole = seen[-1] if seen else (0, 0, 1)
+        self.interlaced = top + bottom > 2 * whole
+        if not video:
+            raise ConvertError("The stream isn't answering right now.")
+        if not audio:
+            raise ConvertError("silent")
+        return video, audio
+
+    def url(self, name):
+        return "/converted?" + urlencode({"t": TOKEN, "id": self.id, "f": name})
+
+    def read(self, name):
+        """Contents and type of one converted file, or None."""
+        self.touched = time.monotonic()
+        if name in ("master.m3u8", "source.m3u8"):
+            return (self.master if name[0] == "m" else self.source), "application/vnd.apple.mpegurl"
+        if not re.fullmatch(r"\d{1,2}(\.m3u8|_\d+\.ts)", name):
+            return None
+        if name.endswith("8") and self.process.poll() not in (None, 0):
+            return None  # FFmpeg gave up, so let the player know
+        for _ in range(10):
+            try:
+                data = (self.folder / name).read_bytes()
+                break
+            except PermissionError:  # Windows: the file is being replaced this instant
+                time.sleep(0.03)
+            except OSError:
+                return None
+        else:
+            return None
+        if name.endswith(".ts"):
+            return data, "video/mp2t"
+        lines = [self.url(l) if l and not l.startswith("#") else l for l in data.decode().splitlines()]
+        return "\n".join(lines) + "\n", "application/vnd.apple.mpegurl"
+
+    def stop(self):
+        self.stopped = True
+        if self.process and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        shutil.rmtree(str(self.folder), ignore_errors=True)
+
+
+class Converter:
+    """Runs one conversion at a time per device and stops it when nobody is watching."""
+
+    def __init__(self):
+        self.lock, self.current, self.wanted = threading.Lock(), None, 0
+        atexit.register(self.stop)
+
+    def play(self, ffmpeg, origin, url, ua, ref):
+        self.wanted += 1
+        mine = self.wanted
+        self.stop()  # interrupts a channel that is still starting
+        with self.lock:
+            if mine != self.wanted:
+                raise ConvertError("Stopped.")
+            self.stop()
+            conversion = Conversion.__new__(Conversion)
+            self.current = conversion  # visible first, because FFmpeg reads through this server
+            conversion.__init__(ffmpeg, origin, url, ua, ref)
+        threading.Thread(target=self.watch, args=(conversion,), daemon=True).start()
+        return conversion.url("master.m3u8")
+
+    def watch(self, conversion):
+        while not conversion.stopped:
+            if time.monotonic() - conversion.touched > 60:
+                conversion.stop()
+            time.sleep(2)
+
+    def stop(self):
+        conversion, self.current = self.current, None
+        if conversion and hasattr(conversion, "process"):
+            conversion.stop()
+
+
+converters = {}  # device address -> Converter
+
+
+# ---------- Watching on a phone on the same Wi-Fi ----------
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows, "reuse" would let two copies of the app share one port
+    allow_reuse_address = os.name != "nt"
+
+
+def make_server(ip):
+    try:
+        return Server((ip, PORT), Handler)
+    except OSError:
+        return Server((ip, 0), Handler)  # port busy: use any free one
+
+
+def is_key(text):
+    return secrets.compare_digest(text.encode(), settings["key"].encode())
+
+
+DEVICES = [  # how each kind of TV describes its browser
+    ("Samsung TV", r"Tizen|SMART-TV|SamsungBrowser.*TV"), ("LG TV", r"Web0S|webOS|NetCast"),
+    ("Fire TV", r"\bAFT\w+|Silk"), ("Sony TV", r"BRAVIA"), ("Hisense TV", r"VIDAA|Hisense"),
+    ("Google TV", r"Google ?TV|Android TV|CrKey|Android(?!.*Mobile)"), ("TV", r"HbbTV|SmartTV|\bTV\b"),
+    ("iPhone", r"iPhone"), ("Phone", r"Mobile"),
+]
+
+
+def device_name(agent):
+    return next((name for name, pattern in DEVICES if re.search(pattern, agent)), "A device")
+
+
+class Pairing:
+    """A new device shows a code. It gets in once that code is allowed on the computer."""
+
+    def __init__(self):
+        self.lock, self.waiting = threading.Lock(), {}
+
+    def ask(self, name):
+        with self.lock:
+            now = time.monotonic()
+            self.waiting = {i: w for i, w in self.waiting.items() if now - w["seen"] < 60}
+            while len(self.waiting) >= 6:
+                self.waiting.pop(next(iter(self.waiting)))
+            used = {w["code"] for w in self.waiting.values()}
+            code = next(c for c in iter(lambda: "%04d" % secrets.randbelow(10000), None) if c not in used)
+            ident = secrets.token_urlsafe(16)
+            self.waiting[ident] = {"code": code, "name": name, "seen": now, "ok": False}
+            return {"id": ident, "code": code}
+
+    def check(self, ident):
+        with self.lock:
+            entry = self.waiting.get(ident)
+            if not entry:
+                return None
+            entry["seen"] = time.monotonic()
+            if entry["ok"]:
+                del self.waiting[ident]
+            return entry["ok"]
+
+    def allow(self, ident):
+        with self.lock:
+            if ident in self.waiting:
+                self.waiting[ident]["ok"] = True
+
+    def listing(self):
+        with self.lock:
+            now = time.monotonic()
+            return [{"id": i, "code": w["code"], "name": w["name"]} for i, w in self.waiting.items()
+                    if not w["ok"] and now - w["seen"] < 10]
+
+
+pairing = Pairing()
+
+
+class Finder:
+    """Asks the network which TVs are there (the same way phones look for TVs to cast to)."""
+
+    ASK = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n"
+           "MX: 2\r\nST: %s\r\n\r\n")
+    KINDS = ("urn:dial-multiscreen-org:service:dial:1", "urn:schemas-upnp-org:device:MediaRenderer:1",
+             "urn:lge-com:service:webos-second-screen:1", "roku:ecp")
+
+    def __init__(self):
+        self.lock, self.found, self.last = threading.Lock(), {}, 0
+
+    def look(self, ip):
+        """Search in the background, at most every 15 seconds."""
+        with self.lock:
+            if time.monotonic() - self.last < 15 and self.last:
+                return
+            self.last = time.monotonic()
+        threading.Thread(target=self.search, args=(ip,), daemon=True).start()
+
+    def search(self, ip):
+        seen = set()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind((ip, 0))
+                sock.settimeout(0.5)
+                for _ in range(2):  # these messages can get lost, so ask twice
+                    for kind in self.KINDS:
+                        sock.sendto((self.ASK % kind).encode(), ("239.255.255.250", 1900))
+                until = time.monotonic() + 4
+                while time.monotonic() < until:
+                    try:
+                        data, sender = sock.recvfrom(4096)
+                    except socket.timeout:
+                        continue
+                    place = re.search(rb"(?im)^location:\s*(\S+)", data)
+                    address = place.group(1).decode("ascii", "ignore") if place else ""
+                    # Only ask the device that answered, never an address it points to elsewhere
+                    if address in seen or urlsplit(address).hostname != sender[0]:
+                        continue
+                    seen.add(address)
+                    threading.Thread(target=self.read, args=(address, sender[0]), daemon=True).start()
+        except OSError:
+            pass
+
+    def read(self, address, ip):
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(address, timeout=4) as response:
+                text = response.read(100000).decode("utf-8", "replace")
+        except (OSError, ValueError):
+            return
+
+        def tag(name):
+            found = re.search(r"<%s>([^<]*)</%s>" % (name, name), text)
+            return html.unescape(found.group(1)).strip()[:60] if found else ""
+
+        if re.search(r"InternetGateway|ZonePlayer|Sonos|Printer", text):
+            return  # routers, speakers and printers answer too
+        with self.lock:
+            self.found[ip] = {"name": tag("friendlyName") or "TV", "maker": tag("manufacturer"), "model": tag("modelName"),
+                              "seen": time.monotonic()}
+
+    def listing(self):
+        with self.lock:
+            return [{k: d[k] for k in ("name", "maker", "model")} for d in self.found.values()
+                    if time.monotonic() - d["seen"] < 120]
+
+
+finder = Finder()
+
+
+class TV:
+    """Messages for the TV screen, which asks for them every second or two."""
+
+    def __init__(self):
+        self.seen, self.now, self.seq, self.message = 0, "", int(time.time()), {}
+
+    def send(self, message):
+        self.message = message
+        self.seq += 1
+
+    def connected(self):
+        return bool(self.seen) and time.monotonic() - self.seen < 8
+
+
+tv = TV()
+
+
+class Library:
+    """The playlist, read once and shared, so a TV only has to load the part it shows."""
+
+    def __init__(self):
+        self.lock, self.address, self.channels, self.time = threading.Lock(), "", [], 0
+
+    def get(self, address):
+        with self.lock:
+            if address != self.address or time.monotonic() - self.time > 1800:
+                with fetch(address) as response:
+                    channels = parse_m3u(response.read().decode("utf-8", "replace"))
+                if not channels:
+                    raise ValueError("The playlist has no channels.")
+                self.address, self.channels, self.time = address, channels, time.monotonic()
+            return self.channels
+
+
+library = Library()
+
+
+class Sharing:
+    """A second way in, for other devices. Off until switched on."""
+
+    def __init__(self):
+        self.lock, self.server = threading.Lock(), None
+
+    def address(self):
+        server = self.server
+        return "%s:%d" % server.server_address[:2] if server else ""
+
+    def turn_on(self):
+        with self.lock:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as finder:
+                finder.connect(("192.0.2.1", 9))  # sends nothing; shows which address this computer uses
+                ip = finder.getsockname()[0]
+            if not ipaddress.ip_address(ip).is_private or ip.startswith("127."):
+                raise OSError("This computer isn't on a home network.")
+            if self.server and self.server.server_address[0] != ip:
+                self.close()  # the computer has moved to another network
+            if not self.server:
+                self.server = make_server(ip)
+                threading.Thread(target=self.server.serve_forever, daemon=True).start()
+            settings["share"] = True
+            save_settings()
+            return "http://%s:%d/?k=%s" % (ip, self.server.server_address[1], settings["key"])
+
+    def turn_off(self):
+        with self.lock:
+            self.close()
+            settings.update(share=False, key=secrets.token_urlsafe(16))  # old links stop working
+            save_settings()
+
+    def close(self):
+        server, self.server = self.server, None
+        if server:
+            server.shutdown()
+            server.server_close()
+
+
+sharing = Sharing()
+
+
+# ---------- Server ----------
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body, content_type, extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        try:
+            self.route()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass  # the browser moved to another channel
+
+    def do_POST(self):
+        """The computer's page saves its favourites and choices, so the TV starts with the same ones."""
+        try:
+            parts = urlsplit(self.path)
+            q = {k: v[0] for k, v in parse_qs(parts.query).items()}
+            size = int(self.headers.get("Content-Length") or 0)
+            host = self.headers.get("Host", "")
+            if (self.server.server_address[0] != "127.0.0.1" or parts.path != "/prefs" or size > 400000
+                    or host.rpartition(":")[0] not in ("127.0.0.1", "localhost")
+                    or not secrets.compare_digest(q.get("t", "").encode(), TOKEN.encode())):
+                return self.reply(403, "Forbidden", "text/plain")
+            prefs = json.loads(self.rfile.read(size))
+            if isinstance(prefs, dict) and prefs != settings["prefs"]:
+                settings["prefs"] = prefs
+                save_settings()
+            self.json({})
+        except ValueError:
+            self.reply(400, "Bad request", "text/plain")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def cookie(self):
+        return "iptv=%s; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax" % settings["key"]
+
+    def route(self):
+        ip, port = self.server.server_address[:2]
+        self.local = ip == "127.0.0.1"
+        names = (ip, "localhost") if self.local else (ip,)
+        if self.headers.get("Host") not in ["%s:%d" % (name, port) for name in names]:
+            return self.reply(403, "Forbidden", "text/plain")
+
+        parts = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        agent = self.headers.get("User-Agent", "")
+        if parts.path in ("/", "/tv"):
+            cookie = re.search(r"(?:^|;\s*)iptv=([\w-]+)", self.headers.get("Cookie", ""))
+            keyed = is_key(q.get("k", ""))
+            if not (self.local or keyed or (cookie and is_key(cookie.group(1)))):
+                return self.reply(200, PAIR_PAGE, "text/html; charset=utf-8")
+            extra = {"Set-Cookie": self.cookie()} if keyed and not self.local else {}
+            if parts.path == "/tv" or device_name(agent).endswith("TV"):
+                prefs = json.dumps(settings["prefs"]).replace("<", "\\u003c")
+                page = TV_PAGE.replace("__TOKEN__", TOKEN).replace("__PREFS__", prefs)
+            else:
+                page = PAGE.replace("__TOKEN__", TOKEN).replace("__LOCAL__", "true" if self.local else "false")
+                page = page.replace("__PLAYLIST__", DEFAULT_PLAYLIST)
+            return self.reply(200, page, "text/html; charset=utf-8", extra)
+        if parts.path == "/pair" and not self.local:
+            if q.get("new"):
+                return self.json(pairing.ask(device_name(agent)))
+            allowed = pairing.check(q.get("id", ""))
+            return self.reply(200, json.dumps({"ok": allowed, "gone": allowed is None}), "application/json",
+                              {"Set-Cookie": self.cookie()} if allowed else {})
+
+        if parts.path in ("/playlist", "/relay", "/vlc", "/convert", "/converted", "/tvlist",
+                          "/tvpoll", "/tvsend", "/tvstatus") or (
+                self.local and parts.path in ("/setup", "/share", "/devices", "/allow")):
+            if not secrets.compare_digest(q.get("t", "").encode(), TOKEN.encode()):
+                return self.reply(403, "Forbidden", "text/plain")
+            return getattr(self, "get_" + parts.path[1:])(q)
+        self.reply(404, "Not found", "text/plain")
+
+    def get_playlist(self, q):
+        try:
+            with fetch(q.get("u", "")) as response:
+                channels = parse_m3u(response.read().decode("utf-8", "replace"))
+            if not channels:
+                raise ValueError("No channels found at that address. Check it is an M3U playlist.")
+            self.reply(200, json.dumps(channels), "application/json")
+        except Exception as err:
+            message = str(getattr(err, "reason", "") or err)
+            if is_cert_error(err):
+                message = ("Python can't verify secure sites on this computer. On a Mac, run "
+                           "'Install Certificates.command' in your Python folder, then try again.")
+            self.reply(502, json.dumps({"error": message}), "application/json")
+
+    def get_relay(self, q):
+        ua, ref = q.get("ua", ""), q.get("ref", "")
+        try:
+            response = fetch(q.get("u", ""), ua, ref, self.headers.get("Range", ""), True)
+        except urllib.error.HTTPError as err:
+            return self.reply(err.code, "Stream server said %d" % err.code, "text/plain")
+        except Exception as err:
+            return self.reply(502, str(err), "text/plain")
+
+        with response:
+            try:
+                first = response.read(1024)
+                is_playlist = first.lstrip(b"\xef\xbb\xbf \r\n").startswith(b"#EXTM3U")
+                rest = response.read() if is_playlist else b""
+            except OSError as err:
+                return self.reply(502, str(err), "text/plain")
+
+            if is_playlist:
+                text = (first + rest).decode("utf-8-sig", "replace")
+                body = rewrite_hls(text, response.geturl(), ua, ref)
+                return self.reply(200, body, "application/vnd.apple.mpegurl")
+
+            self.send_response(response.status)
+            kind = ("video/mp2t" if first[:1] == b"\x47" else
+                    "video/mp4" if first[4:8] in (b"ftyp", b"styp", b"moof", b"sidx") else "application/octet-stream")
+            self.send_header("Content-Type", kind)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for name in ("Content-Length", "Content-Range"):
+                if response.headers.get(name):
+                    self.send_header(name, response.headers[name])
+            self.end_headers()
+            chunk = first
+            while chunk:
+                self.wfile.write(chunk)
+                try:
+                    chunk = response.read(64 * 1024)
+                except OSError:
+                    break  # stream server dropped; the player will retry
+
+    def json(self, data):
+        self.reply(200, json.dumps(data), "application/json")
+
+    def get_convert(self, q):
+        """Start converting a channel, or stop with no address."""
+        converter = converters.setdefault(self.client_address[0], Converter())
+        if not q.get("u"):
+            converter.wanted += 1
+            converter.stop()
+            return self.json({})
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            return self.json({"setup": True})
+        try:
+            origin = "http://127.0.0.1:%d" % main_server.server_address[1]
+            self.json({"src": converter.play(ffmpeg, origin, q["u"], q.get("ua", ""), q.get("ref", ""))})
+        except (ConvertError, OSError, ValueError) as err:
+            self.json({"silent": True} if str(err) == "silent" else {"error": str(err)})
+
+    def get_converted(self, q):
+        running = [c.current for c in list(converters.values())]
+        conversion = next((c for c in running if c and getattr(c, "id", None) == q.get("id")), None)
+        found = conversion.read(q.get("f", "")) if conversion else None
+        if not found:
+            return self.reply(404, "Not found", "text/plain")
+        self.reply(200, *found)
+
+    def get_devices(self, q):
+        """What the "Phone and TV" window shows."""
+        address = sharing.address()
+        if address:
+            finder.look(address.rpartition(":")[0])
+        self.json({"address": address, "waiting": pairing.listing(), "found": finder.listing(),
+                   "tv": tv.connected(), "now": tv.now})
+
+    def get_allow(self, q):
+        pairing.allow(q.get("id", ""))
+        self.json({})
+
+    def get_tvstatus(self, q):
+        self.json({"tv": tv.connected()})
+
+    def get_tvpoll(self, q):
+        tv.seen, tv.now = time.monotonic(), q.get("now", "")[:200]
+        self.json(dict(tv.message if q.get("since") != str(tv.seq) else {}, seq=tv.seq))
+
+    def get_tvsend(self, q):
+        if q.get("stop"):
+            tv.send({"stop": True})
+        elif q.get("u", "").startswith(("http://", "https://")):
+            tv.send({"play": {"url": q["u"], "ua": q.get("ua", ""), "ref": q.get("ref", ""), "name": q.get("n", "Channel"),
+                              "logo": q.get("logo", ""), "country": q.get("c", ""),
+                              "groups": [g for g in q.get("g", "").split(";") if g]}})
+        self.json({"tv": tv.connected()})
+
+    def get_tvlist(self, q):
+        """Channels for the TV: one country's, or the ones matching a search."""
+        try:
+            everything = library.get(str(settings["prefs"].get("playlist") or DEFAULT_PLAYLIST))
+        except Exception:
+            return self.json({"error": "The computer couldn't load the playlist. Check its internet connection."})
+        words = q.get("q", "").lower().split()
+        if words:
+            found = [c for c in everything if all(w in c["name"].lower() for w in words)]
+            found.sort(key=lambda c: not c["name"].lower().startswith(words[0]))
+            return self.json({"channels": found[:200]})
+        countries = sorted({c["country"] for c in everything if c["country"]})
+        country = q.get("c", "") if q.get("c", "") in countries else ""
+        channels = [c for c in everything if not country or c["country"] == country]
+        self.json({"channels": channels[:3000], "countries": countries, "country": country})
+
+    def get_share(self, q):
+        try:
+            if q.get("on") == "1":
+                return self.json({"address": sharing.turn_on()})
+            sharing.turn_off()
+            self.json({})
+        except OSError as err:
+            self.json({"error": "Couldn't share on your Wi-Fi. %s" % err})
+
+    def get_setup(self, q):
+        try:
+            if not find_ffmpeg():
+                install_ffmpeg()
+            self.json({"ready": True})
+        except Exception as err:
+            self.json({"error": str(err)})
+
+    def get_vlc(self, q):
+        """A one-channel playlist file that opens in VLC."""
+        clean = {k: re.sub(r"[\r\n]", " ", v) for k, v in q.items()}
+        lines = ["#EXTM3U", "#EXTINF:-1," + clean.get("n", "Channel")]
+        if clean.get("ua"):
+            lines.append("#EXTVLCOPT:http-user-agent=" + clean["ua"])
+        if clean.get("ref"):
+            lines.append("#EXTVLCOPT:http-referrer=" + clean["ref"])
+        if re.fullmatch(r"[a-z]{2,3}", clean.get("lang", "")):
+            lines.append("#EXTVLCOPT:audio-language=" + clean["lang"])
+        lines.append(clean.get("u", ""))
+        filename = quote(re.sub(r"[^\w -]", "", clean.get("n", "")).strip() or "channel")
+        self.reply(200, "\n".join(lines) + "\n", "audio/x-mpegurl",
+                   {"Content-Disposition": "attachment; filename*=UTF-8''%s.m3u" % filename})
+
+
+# ---------- Pages ----------
+
+PAIR_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>IPTV Player</title>
+<style>body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1424;color:#f3f7fd;font:28px/1.4 "Segoe UI",Roboto,sans-serif;text-align:center}
+div{padding:24px;max-width:900px}b{display:block;margin:18px 0;font-size:150px;line-height:1.1;letter-spacing:14px;margin-right:-14px;color:#4cc2ff}p{margin:0;color:#c5d2e6}h1{margin:0;font-size:44px}
+@media(max-width:700px){body{font-size:19px}b{font-size:84px}h1{font-size:28px}}</style></head>
+<body><div><h1>Connect to IPTV Player</h1><b id="code">&hellip;</b><p id="text">On your computer, open <strong>Phone and TV</strong> and click <strong>Allow</strong> next to this code.</p></div>
+<script>
+var id = "", phone = /iPhone|Mobile/.test(navigator.userAgent);
+function get(path, done) { var x = new XMLHttpRequest(); x.open("GET", path); x.timeout = 5000; x.onload = function () { try { done(JSON.parse(x.responseText)); } catch (e) { done(null); } }; x.onerror = x.ontimeout = function () { done(null); }; x.send(); }
+function fresh() { get("/pair?new=1", function (d) { if (d) { id = d.id; document.getElementById("code").textContent = d.code; } setTimeout(check, 1500); }); }
+function check() { if (!id) return fresh(); get("/pair?id=" + encodeURIComponent(id), function (d) { if (d && d.ok) location.replace(phone ? "/" : "/tv"); else if (d && d.gone) { id = ""; fresh(); } else setTimeout(check, 1500); }); }
+fresh();
+</script></body></html>
+"""
+
+TV_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>IPTV Player</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anek+Latin:wght@400;600;700&display=swap">
+<style>
+/* Plain CSS and ES2015 script on purpose: TVs from 2018 run a 2016 browser. 1rem is 1% of the screen width. */
+:root { --bg:#0b1424; --surface:#17243d; --raise:#26395c; --text:#f3f7fd; --dim:#a9b9d2; --accent:#4cc2ff; --on:#04243a; }
+[data-theme=graphite] { --bg:#17181a; --surface:#26282b; --raise:#3a3e43; --text:#f6f6f5; --dim:#b3b6bb; --accent:#ffb84d; --on:#2b1a00; }
+[data-theme=emerald] { --bg:#08201a; --surface:#10322a; --raise:#1c4b3f; --text:#effbf6; --dim:#a3c9bc; --accent:#46e0a0; --on:#04291a; }
+* { box-sizing:border-box; }
+html { font-size:1vw; background:var(--bg); }
+body { margin:0; height:100vh; overflow:hidden; background:var(--bg); color:var(--text); font:1.5rem/1.3 "Anek Latin", "Segoe UI", Roboto, sans-serif; }
+.gone { display:none !important; }
+button, input { font:inherit; color:inherit; border:0; outline:0; cursor:pointer; }
+h1, h2, p { margin:0; }
+.view { position:absolute; top:0; left:0; right:0; bottom:0; background:var(--bg); }
+.btn { display:inline-block; height:4rem; padding:0 1.9rem; margin-right:.9rem; border-radius:2rem; background:var(--surface); line-height:4.3rem; white-space:nowrap; }
+.btn.f { background:var(--accent); color:var(--on); }
+.bar { position:absolute; top:2.4rem; left:4rem; right:4rem; height:4rem; display:flex; align-items:center; }
+.bar .name { flex:1; font-size:2rem; font-weight:700; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+
+#glow { position:absolute; right:0; top:0; width:55%; height:25rem; overflow:hidden; opacity:.38; }
+#glow img { width:100%; height:100%; object-fit:cover; filter:blur(3.4rem) saturate(1.6); }
+#glow:after { content:""; position:absolute; top:0; left:0; right:0; bottom:0; background:linear-gradient(to right, var(--bg), transparent 55%), linear-gradient(to top, var(--bg), transparent 60%); }
+#about { position:absolute; left:4rem; right:4rem; top:9rem; height:10rem; }
+#about h1 { font-size:4.1rem; line-height:1.08; max-height:4.6rem; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; letter-spacing:-.05rem; }
+#about p { margin-top:.6rem; font-size:1.7rem; color:var(--dim); }
+#rows { position:absolute; top:18.6rem; left:0; right:0; bottom:0; overflow:hidden; }
+.row h2 { padding:0 4rem; font-size:1.8rem; line-height:2.6rem; }
+.strip { display:flex; padding:1rem 4rem 1.6rem; overflow:hidden; }
+.tile { flex:none; width:16.6rem; margin-right:1.6rem; }
+.plate { position:relative; height:10.2rem; border-radius:.9rem; background:#dde4ee; color:#fff; display:flex; align-items:center; justify-content:center; overflow:hidden; border:.35rem solid transparent; background-clip:padding-box; }
+.plate b { font-size:3.6rem; }
+.plate img { position:absolute; top:14%; left:14%; width:72%; height:72%; object-fit:contain; filter:drop-shadow(0 0 .08rem rgba(11,20,36,.75)); }
+.plate i { position:absolute; right:.5rem; bottom:.5rem; padding:.25rem .6rem 0; border-radius:.35rem; background:rgba(10,18,32,.88); font-style:normal; font-size:1.05rem; }
+.plate em { position:absolute; left:.5rem; top:.5rem; color:#ffc53d; font-style:normal; font-size:1.5rem; line-height:1; text-shadow:0 0 .3rem #000, 0 0 .1rem #000; }
+.tile span { display:block; margin:.45rem .35rem 0; font-size:1.4rem; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:var(--dim); }
+.tile.f .plate { border-color:var(--accent); }
+.tile.f span { color:var(--text); font-weight:600; }
+.tile.all .plate { background:var(--surface); color:var(--text); font-size:1.7rem; font-weight:600; background-clip:border-box; }
+#gridBody { position:absolute; top:8.6rem; left:4rem; right:2rem; bottom:0; overflow:hidden; }
+#gridBody .line { display:flex; margin-bottom:1.7rem; }
+#gridEmpty { margin-top:4rem; font-size:2rem; color:var(--dim); max-width:50rem; }
+#query { width:46rem; height:4.4rem; padding:.3rem 1.9rem 0; border-radius:2.2rem; background:var(--surface); font-size:1.8rem; border:.3rem solid transparent; }
+#query.f { border-color:var(--accent); }
+
+#player { background:#000; color:#fff; }
+#video { position:absolute; top:0; left:0; width:100%; height:100%; }
+#cover { position:absolute; top:0; left:0; right:0; bottom:0; background:#0a1220; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; }
+#cover .plate { width:26rem; height:16.2rem; border-radius:1.4rem; } #cover .plate b { font-size:5rem; }
+#cover p { margin:2.4rem 0 2rem; max-width:64rem; font-size:2.2rem; }
+#load { width:18rem; height:.4rem; border-radius:.2rem; background:rgba(255,255,255,.2); overflow:hidden; }
+#load div { width:40%; height:100%; background:var(--accent); animation:go 1.3s infinite; } @keyframes go { from { transform:translateX(-110%); } to { transform:translateX(270%); } }
+#info { position:absolute; left:0; right:0; bottom:0; padding:9rem 4rem 2.8rem; background:linear-gradient(transparent, rgba(5,10,19,.94) 60%); transition:opacity .25s; }
+#info h1 { font-size:3.6rem; line-height:1.1; } #info p { margin:.4rem 0 1.5rem; font-size:1.6rem; color:#c9d3e2; }
+#info .btn { background:rgba(255,255,255,.16); } #info .btn.f { background:#fff; color:#0a1220; }
+#info.off { opacity:0; }
+#side { position:absolute; top:0; bottom:0; left:0; width:33rem; padding:2.6rem 1.4rem 0; background:rgba(9,16,29,.96); color:#fff; }
+#side h2 { padding:0 1.4rem 1.2rem; font-size:2rem; } #sideList { position:absolute; top:7rem; bottom:0; left:1.4rem; right:1.4rem; overflow:hidden; }
+.item { display:block; width:100%; height:4.6rem; padding:0 1.4rem; border-radius:.8rem; background:none; text-align:left; line-height:4.9rem; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.item.on { color:var(--accent); font-weight:600; } .item.f { background:var(--accent); color:var(--on); }
+#menu { background:rgba(5,10,19,.8); } #menuBox { position:absolute; top:6rem; bottom:6rem; left:50%; width:44rem; margin-left:-22rem; border-radius:1.6rem; background:var(--surface); overflow:hidden; }
+#menuBox h2 { padding:2rem 2.8rem 1.2rem; font-size:2.2rem; } #menuList { position:absolute; top:6.6rem; left:1.4rem; right:1.4rem; bottom:1.4rem; overflow:hidden; }
+#toast { position:absolute; right:4rem; top:3rem; padding:1rem 1.8rem .8rem; border-radius:.9rem; background:rgba(10,18,32,.92); color:#fff; font-size:1.7rem; }
+.hideMouse { cursor:none; }
+</style>
+</head>
+<body>
+<div class="view" id="home">
+  <div id="glow"></div>
+  <div class="bar"><div class="name">IPTV Player</div><button class="btn" id="bSearch">Search</button><button class="btn" id="bCountry">Country</button><button class="btn" id="bLang">Audio</button></div>
+  <div id="about"><h1 id="aTitle">Loading channels&hellip;</h1><p id="aFacts"></p></div>
+  <div id="rows"></div>
+</div>
+<div class="view gone" id="grid">
+  <div class="bar"><div class="name" id="gTitle"></div><input id="query" class="gone" placeholder="Channel name" aria-label="Channel name"></div>
+  <div id="gridBody"></div>
+</div>
+<div class="view gone" id="player">
+  <video id="video" playsinline></video>
+  <div id="cover"><div id="coverPlate"></div><p id="coverText"></p><div id="load"><div></div></div><div id="coverKeys"></div></div>
+  <div id="info" class="off"><h1 id="pTitle"></h1><p id="pFacts"></p><div id="pKeys"></div></div>
+  <div id="side" class="gone"><h2 id="sTitle"></h2><div id="sideList"></div></div>
+</div>
+<div class="view gone" id="menu"><div id="menuBox"><h2 id="mTitle"></h2><div id="menuList"></div></div></div>
+<div id="toast" class="gone"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+<script>
+"use strict";
+var TOKEN = "__TOKEN__", PREFS = __PREFS__;
+var LANGS = { tel: "Telugu", hin: "Hindi", eng: "English", tam: "Tamil", kan: "Kannada", mal: "Malayalam", mar: "Marathi", ben: "Bengali", guj: "Gujarati", pan: "Punjabi", urd: "Urdu" };
+var SHORT = { te: "tel", hi: "hin", en: "eng", ta: "tam", kn: "kan", ml: "mal", mr: "mar", bn: "ben", gu: "guj", pa: "pan", ur: "urd" };
+var PLACES = { in: "India", au: "Australia", us: "United States", uk: "United Kingdom", gb: "United Kingdom", nz: "New Zealand", ca: "Canada", ae: "United Arab Emirates", pk: "Pakistan", bd: "Bangladesh", lk: "Sri Lanka", np: "Nepal", sg: "Singapore", my: "Malaysia", de: "Germany", fr: "France", es: "Spain", it: "Italy", nl: "Netherlands", br: "Brazil", mx: "Mexico", jp: "Japan", kr: "South Korea", cn: "China", ru: "Russia", tr: "Turkey", za: "South Africa", sa: "Saudi Arabia", qa: "Qatar", ie: "Ireland" };
+var TINTS = ["#2463c9", "#0f8577", "#c4500f", "#6741c9", "#b3265a", "#2d7d3f", "#96690a", "#41617f"];
+var $ = function (id) { return document.getElementById(id); };
+function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function clear(e) { while (e.firstChild) e.removeChild(e.firstChild); return e; }
+function show(e, on) { e.classList.toggle("gone", !on); }
+var store = {
+  get: function (k, d) { try { var v = JSON.parse(localStorage.getItem("tv." + k)); return v == null ? d : v; } catch (e) { return d; } },
+  set: function (k, v) { try { localStorage.setItem("tv." + k, JSON.stringify(v)); } catch (e) {} }
+};
+function link(path, params) {
+  var out = path + "?t=" + TOKEN;
+  for (var k in params) if (params[k] != null) out += "&" + k + "=" + encodeURIComponent(params[k]);
+  return out;
+}
+function ask(path, params) {
+  return fetch(link(path, params)).then(function (r) { return r.json().then(function (d) { if (!r.ok || d.error) throw new Error(d.error || "The computer said no."); return d; }); });
+}
+function place(code) {
+  if (!code) return "";
+  if (PLACES[code]) return PLACES[code];
+  try { return new Intl.DisplayNames(["en"], { type: "region" }).of(code.toUpperCase()); } catch (e) { return code.toUpperCase(); }
+}
+if (PREFS.theme && PREFS.theme !== "daylight") document.documentElement.setAttribute("data-theme", PREFS.theme);
+
+var all = [], countries = [], country = store.get("country", PREFS.country == null ? "in" : PREFS.country), lang = store.get("lang", PREFS.lang == null ? "tel" : PREFS.lang);
+var stars = store.get("stars", {}), seeds = {};
+(PREFS.favs || []).forEach(function (u) { seeds[u] = true; });
+function starred(c) { return stars[c.url] == null ? !!seeds[c.url] : stars[c.url]; }
+
+/* ---- Moving around. Each screen is a list of lines, each line a list of things to land on ---- */
+var stack = [];   // open screens, last one on top
+function topView() { return stack[stack.length - 1]; }
+function focusOn(e, still) {
+  var s = topView();
+  if (!e || s.at === e) return;
+  if (s.at) { s.at.classList.remove("f"); if (s.at.blur) s.at.blur(); }
+  s.at = e; e.classList.add("f");
+  for (var i = 0; i < s.lines.length; i++) { var n = s.lines[i].indexOf(e); if (n >= 0) { s.row = i; s.col = n; s.lines[i].last = n; } }
+  if (!still) bring(e, s);
+  if (s.moved) s.moved(e);
+}
+function glide(box, key, to) {
+  to = Math.max(0, Math.round(to));
+  if (Math.abs(box[key] - to) < 2) return;
+  if (box.scrollTo && "scrollBehavior" in document.documentElement.style) { var o = { behavior: "smooth" }; o[key === "scrollTop" ? "top" : "left"] = to; box.scrollTo(o); }
+  else box[key] = to;
+}
+function bring(e, s) {
+  var strip = e.parentNode, rem = window.innerWidth / 100;
+  if (strip.classList.contains("strip")) glide(strip, "scrollLeft", e.offsetLeft - strip.offsetLeft - 4 * rem - (e.previousSibling ? 18.2 * rem : 0));
+  if (!s.box || !s.box.contains(e)) return;
+  var line = strip.classList.contains("strip") ? strip.parentNode : strip.classList.contains("line") ? strip : e;
+  var over = line.offsetTop - s.box.offsetTop;
+  if (s.box.offsetParent && line.offsetParent === s.box) over = line.offsetTop;
+  var first = s.lines[s.box === $("rows") ? 1 : 0];
+  glide(s.box, "scrollTop", first && first.indexOf(e) >= 0 ? 0 : s.box === $("rows") ? over : over - s.box.clientHeight / 2 + line.offsetHeight / 2);
+}
+function move(dx, dy) {
+  var s = topView();
+  if (s.key && s.key(dx, dy)) return;
+  if (!s.lines.length) return;
+  if (!s.at) return focusOn(s.lines[0][0]);
+  if (dx) return focusOn(s.lines[s.row][s.col + dx]);
+  var next = s.row + dy;
+  while (s.lines[next] && !s.lines[next].length) next += dy;
+  var line = s.lines[next];
+  if (!line) return;
+  var keep = s.columns ? Math.min(s.col, line.length - 1) : line.last || 0;
+  focusOn(line[keep]);
+}
+function openView(s) { stack.push(s); if (s.view) show(s.view, true); history.pushState({ depth: stack.length }, ""); }
+function closeTop() {
+  if (stack.length < 2) return;
+  var s = stack.pop();
+  if (s.view) show(s.view, false);
+  if (s.closed) s.closed();
+  if (topView().back) topView().back();
+}
+window.addEventListener("popstate", function () { closeTop(); });
+function back() { if (stack.length > 1) history.back(); }
+// The remote's pointer (LG Magic Remote, Samsung) works like a mouse. Resting it on an edge scrolls.
+function here(e) { return topView().lines.some(function (l) { return l.indexOf(e) >= 0; }); }
+var spot = null, moving = false;
+document.addEventListener("mousemove", function (e) {
+  moving = !spot || spot.x !== e.clientX || spot.y !== e.clientY;
+  spot = { x: e.clientX, y: e.clientY };
+}, true);
+setInterval(function () {
+  if (!spot || topView() === player) return;
+  var x = spot.x / window.innerWidth, y = spot.y / window.innerHeight;
+  if (y > .95) move(0, 1); else if (y < .03) move(0, -1); else if (x > .975) move(1, 0); else if (x < .02) move(-1, 0);
+}, 450);
+function live(e, run) {
+  e.run = run;
+  e.addEventListener("mousemove", function () { if (moving && topView().at !== e && here(e)) focusOn(e, true); });
+  e.addEventListener("click", function (ev) { ev.stopPropagation(); if (here(e)) { focusOn(e, true); run(); } });
+  return e;
+}
+window.addEventListener("wheel", function (e) { move(0, e.deltaY > 0 ? 1 : -1); });
+
+document.addEventListener("keydown", function (e) {
+  spot = null;
+  var k = e.keyCode, typing = document.activeElement === $("query"), s = topView();
+  if (k === 8 && typing) return;
+  if (k === 8 || k === 27 || k === 461 || k === 10009) { e.preventDefault(); return back(); }
+  if (k === 13) { if (typing) { $("query").blur(); search(); } else if (s.ok && s.ok()) {} else if (s.at) s.at.run(); e.preventDefault(); return; }
+  if (typing && (k === 37 || k === 39)) return;
+  if (k >= 37 && k <= 40) { e.preventDefault(); return move(k === 37 ? -1 : k === 39 ? 1 : 0, k === 38 ? -1 : k === 40 ? 1 : 0); }
+  if (!current) return;
+  if (k === 427 || k === 33) step(1); else if (k === 428 || k === 34) step(-1);   // channel buttons
+  else if (k === 415) video.play(); else if (k === 19) video.pause();
+  else if (k === 10252 || k === 179 || k === 32) pause();
+  else if (k === 413) back();
+});
+
+/* ---- Channels ---- */
+function tidy(c) {
+  var size = c.name.match(/\((\d{3,4})[pi]\)/);
+  c.height = size ? +size[1] : 0;
+  c.title = c.name.replace(/\s*(\(\d{3,4}[pi]\)|\[[^\]]+\])/g, "").trim() || c.name;
+  c.groups = c.groups.filter(function (g) { return g !== "Undefined"; });
+  return c;
+}
+function tint(c) { var n = 7; for (var i = 0; i < c.title.length; i++) n = (n * 31 + c.title.charCodeAt(i)) >>> 0; return TINTS[n % TINTS.length]; }
+function plate(c) {
+  var p = el("div", "plate"), words = c.title.replace(/[^A-Za-z0-9 ]/g, "").split(" ").filter(Boolean);
+  var mono = el("b", "", words.map(function (w) { return w[0]; }).join("").slice(0, 3) || c.title.slice(0, 1));
+  p.style.backgroundColor = tint(c); p.appendChild(mono);
+  if (c.logo) {
+    var img = el("img"); img.alt = ""; img.setAttribute("loading", "lazy");
+    img.onload = function () { p.style.backgroundColor = ""; if (mono.parentNode) p.removeChild(mono); };
+    img.onerror = function () { p.removeChild(img); };
+    img.src = c.logo; p.appendChild(img);
+  }
+  return p;
+}
+function tile(c, queue) {
+  var t = el("div", "tile"), p = plate(c);
+  if (c.height) p.appendChild(el("i", "", c.height + "p"));
+  if (starred(c)) p.appendChild(el("em", "", "\u2605"));
+  t.appendChild(p); t.appendChild(el("span", "", c.title));
+  t.channel = c;
+  return live(t, function () { play(c, queue); });
+}
+function facts(c) { return [place(c.country), c.groups.join(", "), c.height ? c.height + "p" : ""].filter(Boolean).join(",  "); }
+
+function load() {
+  $("aTitle").textContent = "Loading channels\u2026"; $("aFacts").textContent = "";
+  return ask("/tvlist", { c: country, l: LANGS[lang] }).then(function (d) {
+    all = d.channels.map(tidy); countries = d.countries; country = d.country;
+    drawHome();
+  }).catch(function (e) {
+    $("aTitle").textContent = "Couldn't load the channels";
+    $("aFacts").textContent = e instanceof TypeError ? "Check that the computer is on and IPTV Player is still running." : e.message;
+    clear($("rows")); home.lines = [bar];
+    var again = el("button", "btn", "Try again"), line = el("div", "strip"); line.appendChild(live(again, load)); $("rows").appendChild(line);
+    home.lines.push([again]); home.at = null; if (topView() === home) focusOn(again);
+  });
+}
+function nice(list) { return list.slice().sort(function (a, b) { return !!b.logo - !!a.logo || b.height - a.height; }); }
+var home = { view: $("home"), box: $("rows"), lines: [], moved: function (e) {
+  var c = e.channel;
+  if (!c) { if (e.about) { $("aTitle").textContent = e.about; $("aFacts").textContent = e.more || ""; } return; }
+  $("aTitle").textContent = c.title; $("aFacts").textContent = facts(c);
+  clear($("glow")); if (c.logo) { var g = el("img"); g.src = c.logo; g.onerror = function () { clear($("glow")); }; $("glow").appendChild(g); }
+}, back: function () { if (changed) drawHome(true); } };
+var changed = false;   // something was watched or starred since the rows were drawn
+var bar = [$("bSearch"), $("bCountry"), $("bLang")];
+live($("bSearch"), function () { openGrid("Search", null); }); $("bSearch").about = "Search"; $("bSearch").more = "Find a channel from any country";
+live($("bCountry"), function () {
+  menu("Country", [["", "All countries"]].concat(countries.map(function (c) { return [c, place(c)]; }).sort(function (a, b) { return a[1] < b[1] ? -1 : 1; })), country, function (v) { country = v; store.set("country", v); load(); });
+}); $("bCountry").about = "Country";
+live($("bLang"), function () {
+  menu("Preferred audio", Object.keys(LANGS).map(function (k) { return [k, LANGS[k]]; }).concat([["", "Channel's own choice"]]), lang, function (v) { lang = v; store.set("lang", v); load(); });
+}); $("bLang").about = "Preferred audio"; $("bLang").more = "Channels with several languages start in this one";
+
+function drawHome(keep) {
+  $("bCountry").textContent = country ? place(country) : "All countries"; $("bCountry").more = "Showing " + (country ? place(country) : "every country");
+  $("bLang").textContent = LANGS[lang] ? LANGS[lang] + " audio" : "Audio";
+  var was = keep && home.at && home.at.channel, wasName = keep && home.names && home.names[home.row], wasRow = 0, wasTop = $("rows").scrollTop;
+  changed = false;
+  var rows = [], count = {}, speaks = LANGS[lang], own = all.filter(function (c) { return speaks && c.title.indexOf(speaks) >= 0; });
+  var recent = store.get("recent", []);
+  if (recent.length) rows.push(["Watch again", recent]);
+  var kept = store.get("kept", {}), mine = all.concat(PREFS.starred || []).filter(function (c, i, a) { return starred(c) && a.map(function (x) { return x.url; }).indexOf(c.url) === i; });
+  Object.keys(kept).forEach(function (u) { if (stars[u] && !mine.some(function (c) { return c.url === u; })) mine.push(kept[u]); });
+  if (mine.length) rows.push(["Favourites", mine]);
+  if (own.length > 2) rows.push(["In " + speaks, nice(own)]);
+  all.forEach(function (c) { c.groups.forEach(function (g) { count[g] = (count[g] || 0) + 1; }); });
+  Object.keys(count).filter(function (g) { return count[g] > 3; }).sort(function (a, b) { return count[b] - count[a]; }).slice(0, 10).forEach(function (g) {
+    rows.push([g, nice(all.filter(function (c) { return c.groups.indexOf(g) >= 0; }))]);
+  });
+  rows.push(["All channels", all]);
+  home.names = [""].concat(rows.map(function (r) { return r[0]; })); if (wasName) wasRow = home.names.indexOf(wasName);
+  clear($("rows")); home.lines = [bar]; home.at = null;
+  rows.forEach(function (r) {
+    var row = el("div", "row"), strip = el("div", "strip"), line = [];
+    row.appendChild(el("h2", "", r[0]));
+    r[1].slice(0, 20).forEach(function (c) { var t = tile(c, r[1]); line.push(t); strip.appendChild(t); });
+    if (r[1].length > 20) {
+      var more = el("div", "tile all"); more.appendChild(el("div", "plate", "See all " + r[1].length)); more.about = r[0]; more.more = r[1].length + " channels";
+      live(more, function () { openGrid(r[0], r[1]); }); line.push(more); strip.appendChild(more);
+    }
+    row.appendChild(strip); $("rows").appendChild(row); home.lines.push(line);
+  });
+  var pad = el("div"); pad.style.height = "30rem"; $("rows").appendChild(pad);
+  bar.forEach(function (b) { b.classList.remove("f"); });
+  var target = null;
+  if (was) home.lines.some(function (l, i) { return i && l.some(function (t) { if (t.channel && t.channel.url === was.url && (i === wasRow || !target)) { target = t; return i === wasRow; } }); });
+  $("rows").scrollTop = was ? wasTop : 0;
+  focusOn(target || (home.lines[1] && home.lines[1][0]) || bar[1]);
+}
+
+/* ---- See all, and search ---- */
+var grid = { view: $("grid"), box: $("gridBody"), lines: [], columns: true, closed: function () { grid.at = null; clear($("gridBody")); $("query").blur(); }, back: function () {} };
+grid.moved = function () { if (grid.row > grid.lines.length - 4) fill(); };
+function openGrid(title, list) {
+  $("gTitle").textContent = title; show($("query"), !list); show($("gTitle"), !!list || true);
+  grid.lines = list ? [] : [[$("query")]]; grid.at = null; clear($("gridBody")); openView(grid);
+  if (list) { grid.list = list; grid.done = 0; fill(); focusOn(grid.lines[0][0]); }
+  else { $("query").value = ""; grid.list = []; grid.done = 0; focusOn($("query")); $("query").focus(); }
+}
+function fill() {
+  for (var n = 0; n < 5 && grid.done < grid.list.length; n++) {
+    var line = [], box = el("div", "line");
+    grid.list.slice(grid.done, grid.done + 5).forEach(function (c) { var t = tile(c, grid.list); line.push(t); box.appendChild(t); });
+    grid.done += 5; grid.lines.push(line); $("gridBody").appendChild(box);
+  }
+}
+live($("query"), function () { $("query").focus(); });
+var searching;
+$("query").addEventListener("input", function () { clearTimeout(searching); searching = setTimeout(search, 700); });
+function search() {
+  clearTimeout(searching);
+  var q = $("query").value.trim();
+  if (!q || q === grid.asked) return;
+  grid.asked = q;
+  ask("/tvlist", { q: q }).then(function (d) {
+    if (topView() !== grid || grid.asked !== q) return;
+    clear($("gridBody")); grid.lines = [[$("query")]]; grid.list = d.channels.map(tidy); grid.done = 0; fill();
+    if (!grid.list.length) $("gridBody").appendChild(el("p", "", "No channel is called \u201c" + q + "\u201d. Try a shorter name.")).id = "gridEmpty";
+  }).catch(function (e) { toast(e.message); });
+}
+
+/* ---- Menus ---- */
+var menuScreen = { view: $("menu"), box: $("menuList"), lines: [], closed: function () { menuScreen.at = null; } };
+function menu(title, items, value, chosen) {
+  $("mTitle").textContent = title; clear($("menuList")); menuScreen.lines = []; menuScreen.at = null;
+  var on;
+  items.forEach(function (i) {
+    var b = el("button", "item" + (i[0] === value ? " on" : ""), i[1]);
+    live(b, function () { menuScreen.after = function () { chosen(i[0]); }; back(); });
+    if (i[0] === value) on = b;
+    $("menuList").appendChild(b); menuScreen.lines.push([b]);
+  });
+  menuScreen.closed = function () { menuScreen.at = null; var run = menuScreen.after; menuScreen.after = null; if (run) setTimeout(run, 0); };
+  openView(menuScreen); focusOn(on || menuScreen.lines[0][0]);
+}
+var toastTimer;
+function toast(text) { $("toast").textContent = text; show($("toast"), true); clearTimeout(toastTimer); toastTimer = setTimeout(function () { show($("toast"), false); }, 2500); }
+
+/* ---- Playing ---- */
+var video = $("video"), hls = null, current = null, queue = [], picked = "", startTimer, soundTimer, infoTimer, converting = false, stalls = [];
+var needsHelp = store.get("dolby", {});
+var player = { view: $("player"), lines: [], ok: function () { if ($("info").classList.contains("off") && !playerBad()) { info(true); return true; } },
+  key: function (dx, dy) {
+    if (playerBad()) return false;
+    if (dy) { step(dy); return true; }
+    if ($("info").classList.contains("off")) { if (dx < 0) channels(); else info(true); return true; }
+    info(true); return false;
+  },
+  closed: function () { stop(); endConversion(); current = null; clearTimeout(infoTimer); player.at = null; },
+  back: function () { draw(); } };
+function playerBad() { return !$("cover").classList.contains("gone") && player.lines.bad; }
+function info(on) {
+  clearTimeout(infoTimer);
+  $("info").classList.toggle("off", !on); document.body.classList.toggle("hideMouse", !on && !!current);
+  if (on) infoTimer = setTimeout(function () { if (!video.paused) info(false); }, 5000);
+}
+document.addEventListener("mousemove", function (e) { if (topView() === player && (e.movementX || e.movementY)) info(true); });
+$("player").addEventListener("click", function () { if (topView() === player && !playerBad()) pause(); });
+function pause() { if (video.paused) { video.play(); info(true); } else { video.pause(); info(true); } draw(); }
+video.addEventListener("pause", function () { draw(); }); video.addEventListener("play", function () { draw(); });
+
+function trackName(t) { return LANGS[SHORT[t.lang] || t.lang] || t.name || "Track " + (t.id + 1); }
+function draw() {   // the buttons under the channel's name
+  if (!current || topView() !== player || player.lines.bad) return;
+  var keep = player.at && player.at.id, box = clear($("pKeys")), line = [];
+  function add(id, text, run) { var b = el("button", "btn", text); b.id = id; live(b, function () { run(); info(true); }); box.appendChild(b); line.push(b); }
+  add("kPlay", video.paused ? "Play" : "Pause", pause);
+  add("kList", "Channels", channels);
+  add("kStar", starred(current) ? "\u2605 Favourite" : "\u2606 Favourite", function () {
+    var on = !starred(current), kept = store.get("kept", {}); stars[current.url] = on; store.set("stars", stars); changed = true;
+    if (on) kept[current.url] = current; else delete kept[current.url]; store.set("kept", kept); draw();
+  });
+  if (hls && hls.audioTracks.length > 1) add("kAudio", "Audio: " + trackName(hls.audioTracks[hls.audioTrack] || hls.audioTracks[0]), function () {
+    menu("Audio", hls.audioTracks.map(function (t) { return [t.id, trackName(t)]; }), hls.audioTrack, function (id) { if (hls) { hls.audioTrack = id; picked = hls.audioTracks[id].lang || ""; } });
+  });
+  add("kStop", "All channels", back);
+  player.lines = [line]; player.at = null; focusOn(line.filter(function (b) { return b.id === keep; })[0] || line[0]);
+  var h = video.videoHeight;
+  $("pTitle").textContent = current.title;
+  $("pFacts").textContent = [place(current.country), current.groups.join(", "), h ? h + "p" + (h >= 1000 ? " Full HD" : h >= 700 ? " HD" : "") : ""].filter(Boolean).join(",  ");
+}
+video.addEventListener("resize", draw);
+
+function channels() {
+  info(false);
+  var side = { box: $("sideList"), view: $("side"), lines: [], closed: function () {}, key: function (dx) { if (dx > 0) { back(); return true; } } }, at = Math.max(0, index()), from = Math.max(0, at - 60), on;
+  clear($("sideList")); $("sTitle").textContent = "Channels";
+  queue.slice(from, from + 160).forEach(function (c) {
+    var b = el("button", "item" + (c === current || c.url === current.url ? " on" : ""), (starred(c) ? "\u2605 " : "") + c.title);
+    live(b, function () { side.closed = function () { setTimeout(function () { play(c, queue); }, 0); }; back(); });
+    if (c.url === current.url) on = b;
+    $("sideList").appendChild(b); side.lines.push([b]);
+  });
+  openView(side); focusOn(on || side.lines[0][0]);
+}
+
+// Text over the channel's card. No text reveals the picture.
+function say(text, buttons) {
+  show($("cover"), !!text); $("coverText").textContent = text || ""; show($("load"), !!text && !buttons);
+  var box = clear($("coverKeys")), line = [];
+  (buttons || []).forEach(function (b) { var e = el("button", "btn", b[0]); live(e, b[1]); box.appendChild(e); line.push(e); });
+  if (buttons) { info(false); player.lines = [line]; player.lines.bad = true; if (topView() === player) { player.at = null; focusOn(line[0]); } }
+  else if (player.lines.bad) { player.lines = []; player.at = null; }
+}
+function index() { for (var i = 0; i < queue.length; i++) if (current && queue[i].url === current.url) return i; return -1; }
+function step(by) { if (queue.length) play(queue[(index() + by + queue.length) % queue.length], queue); }
+function stop() {
+  clearTimeout(startTimer); clearTimeout(soundTimer);
+  if (hls) { hls.destroy(); hls = null; }
+  video.removeAttribute("src"); video.load();
+}
+function endConversion() { if (converting) { converting = false; fetch(link("/convert", {})).catch(function () {}); } }
+
+function play(c, list) {
+  stop(); endConversion();
+  while (stack.length && topView() !== player && stack.indexOf(player) >= 0) { var s = stack.pop(); show(s.view, false); }
+  current = c; queue = list || [c]; picked = "";
+  if (topView() !== player) { player.lines = []; player.at = null; openView(player); }
+  clear($("coverPlate")).appendChild(plate(c));
+  if (needsHelp[c.url]) return convert(c);
+  say("Connecting to " + c.title); draw(); info(false);
+  start(c, link("/relay", { u: c.url, ua: c.ua, ref: c.ref }), false);
+}
+function fail(c) {
+  if (current !== c) return;
+  stop();
+  say(c.title + " isn't playing. It may be offline, or blocked in your region.", [["Next channel", function () { step(1); }], ["Try again", function () { play(c, queue); }], ["All channels", back]]);
+}
+// Sound or video this TV can't play is converted by the computer
+function convert(c, found) {
+  if (current !== c) return;
+  if (found) { needsHelp[c.url] = 1; store.set("dolby", needsHelp); }
+  stop(); converting = true;
+  say("Getting " + c.title + " ready. This takes a few seconds."); info(false);
+  fetch(link("/convert", { u: c.url, ua: c.ua, ref: c.ref })).then(function (r) { return r.json(); }).catch(function () { return { error: "The computer isn't answering." }; }).then(function (r) {
+    if (current !== c) return;
+    if (r.src) return start(c, r.src, true);
+    converting = false;
+    var keys = [["Next channel", function () { step(1); }], ["Try again", function () { play(c, queue); }], ["All channels", back]];
+    if (r.setup) return say(c.title + " needs converting first. On your computer, play this channel once and choose Download and continue. Then try again here.", keys);
+    delete needsHelp[c.url]; store.set("dolby", needsHelp);
+    if (r.silent) return start(c, link("/relay", { u: c.url, ua: c.ua, ref: c.ref }), true);
+    say(c.title + " couldn't be converted. " + r.error, keys);
+  });
+}
+function start(c, src, converted) {
+  stalls = [];
+  startTimer = setTimeout(function () { if (!$("cover").classList.contains("gone") && !player.lines.bad) fail(c); }, 30000);
+  if (window.Hls && Hls.isSupported()) {
+    var mended = false, D = Hls.ErrorDetails;
+    hls = new Hls({ maxBufferLength: 20, maxMaxBufferLength: 40, backBufferLength: 10 });
+    hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, function () {
+      var want = LANGS[SHORT[picked] || picked || lang] || "", t = want && hls.audioTracks.filter(function (t) { return trackName(t).indexOf(want) >= 0; })[0];
+      if (t && t.id !== hls.audioTrack) hls.audioTrack = t.id;
+      draw();
+    });
+    hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, draw);
+    hls.on(Hls.Events.MANIFEST_PARSED, function () {
+      var best = -1;
+      hls.levels.forEach(function (l, i) { var b = hls.levels[best]; if (!b || (l.height <= 1080 && b.height > 1080) || ((l.height <= 1080) === (b.height <= 1080) && (l.height - b.height || l.bitrate - b.bitrate) > 0)) best = i; });
+      if (hls.levels.length > 1) hls.currentLevel = best;
+      begin();
+    });
+    hls.on(Hls.Events.ERROR, function (_, e) {
+      if (!converted && (e.details === D.MANIFEST_INCOMPATIBLE_CODECS_ERROR || e.details === D.BUFFER_ADD_CODEC_ERROR || (e.details === D.FRAG_PARSING_ERROR && e.frag && e.frag.type === "audio"))) return convert(c, true);
+      if (!e.fatal) return;
+      if (e.type === Hls.ErrorTypes.MEDIA_ERROR && !mended) { mended = true; hls.recoverMediaError(); }
+      else if (e.type === Hls.ErrorTypes.MEDIA_ERROR && !converted) convert(c, true);
+      else fail(c);
+    });
+    hls.loadSource(src); hls.attachMedia(video);
+  } else { video.src = src; video.onerror = function () { if (video.getAttribute("src")) fail(c); }; begin(); }
+  video.onplaying = function () {
+    if (current !== c) return;
+    say(""); draw(); if (!video.paused && !infoHeld) info(false);
+    changed = true;
+    store.set("recent", [c].concat(store.get("recent", []).filter(function (x) { return x.url !== c.url; })).slice(0, 12));
+    clearTimeout(soundTimer);
+    if (!converted) soundTimer = setTimeout(function () { if (current === c && !video.paused && video.webkitVideoDecodedByteCount > 0 && video.webkitAudioDecodedByteCount === 0) convert(c, true); }, 4000);
+  };
+}
+var infoHeld = false;
+function begin() {
+  var p = video.play();
+  if (p && p.catch) p.catch(function (e) { if (e.name === "NotAllowedError") say("Press OK to start.", [["Start", function () { say("Starting"); video.play(); }]]); });
+}
+// Three stalls in a minute: let the quality drop to what the Wi-Fi can manage
+video.addEventListener("waiting", function () {
+  if (!hls || !$("cover").classList.contains("gone") || video.currentTime < 3) return;
+  var now = Date.now(); stalls = stalls.filter(function (t) { return now - t < 60000; }).concat(now);
+  if (stalls.length >= 3) { stalls = []; hls.currentLevel = -1; }
+});
+
+/* ---- "Play on TV" from the computer or phone ---- */
+var seq = -1;
+function listen() {
+  ask("/tvpoll", { since: seq, now: current ? current.title : "" }).then(function (d) {
+    var first = seq < 0; seq = d.seq;
+    if (!first && d.play) { var c = tidy(d.play); play(c, all.some(function (x) { return x.url === c.url; }) ? all : [c]); }
+    if (!first && d.stop && current) back();
+    setTimeout(listen, 1500);
+  }).catch(function () { setTimeout(listen, 6000); });
+}
+history.replaceState({ depth: 1 }, "");
+stack.push(home); load(); listen();
+</script>
+</body>
+</html>
+"""
+
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#0b1424">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="IPTV Player">
-<meta name="robots" content="noindex">
-<link rel="apple-touch-icon" href="icon.png">
-<link rel="icon" href="icon.png">
 <title>IPTV Player</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anek+Latin:wdth,wght@75..125,400..800&display=swap">
 <style>
@@ -120,7 +1521,7 @@ video { position:absolute; inset:0; width:100%; height:100%; }
 #facts { display:flex; flex-wrap:wrap; gap:2px 20px; margin:5px 0 16px; font-size:17px; color:var(--dim); }
 #facts .hd { color:var(--accent); font-weight:600; }
 .keys { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-#panel .icon, #guideBtn, #panel .vlc { background:none; } #panel .icon:hover, #guideBtn:hover, #panel .vlc:hover, #guideBtn[aria-pressed=true] { background:var(--raise); }
+#panel .icon, #guideBtn, #toTv, #panel .vlc { background:none; } #toTv:hover { background:var(--raise); } #panel .icon:hover, #guideBtn:hover, #panel .vlc:hover, #guideBtn[aria-pressed=true] { background:var(--raise); }
 #panel .playPause, #panel .playPause:hover { width:52px; min-height:52px; margin-right:6px; border-radius:50%; background:#fff; color:#0a1220; }
 .gap { flex:1; }
 #volume { width:104px; height:42px; padding:0; background:none; accent-color:#fff; cursor:pointer; }
@@ -160,7 +1561,12 @@ body:not(.watch) #mini { position:absolute; inset:auto 0 0; display:flex; align-
 #mini .icon { position:relative; width:36px; min-height:36px; }
 #mini { transition:opacity .2s; }
 #unmute { position:absolute; right:22px; top:18px; } body:not(.watch) #unmute { display:none; }
-#phone p { margin:0 0 16px; } #qr { width:230px; margin:0 auto 16px; padding:14px; border-radius:12px; background:#fff; } #qr:empty { display:none; } #qr svg { display:block; width:100%; height:auto; }
+#phone { width:min(560px, calc(100vw - 32px)); } #phone p { margin:0 0 16px; } #phone .quiet { font-size:15px; color:var(--dim); } #phone a { color:var(--accent); }
+#kinds { margin-bottom:22px; } #kinds button { min-width:96px; background:var(--bg); } #kinds [aria-pressed=true] { background:var(--accent); color:var(--on); font-weight:600; }
+#phone ol { margin:0 0 18px; padding:0 0 0 22px; } #phone li { margin-bottom:16px; padding-left:6px; } #phone li b { display:block; font-weight:600; } #phone li > span { display:block; color:var(--dim); }
+#tvAddress { font-size:34px; font-weight:700; color:var(--accent) !important; user-select:all; line-height:1.25; }
+.ask { display:flex; align-items:center; gap:14px; margin-top:8px; padding:8px 8px 8px 16px; border-radius:12px; background:var(--bg); color:var(--text); } .ask strong { font-size:26px; letter-spacing:.06em; } .ask span { flex:1; }
+#tvState:empty { display:none; } #tvState { padding:12px 16px; border-radius:12px; background:var(--bg); } #qr { width:230px; margin:0 auto 16px; padding:14px; border-radius:12px; background:#fff; } #qr:empty { display:none; } #qr svg { display:block; width:100%; height:auto; }
 #phoneLink { font-size:14px; color:var(--dim); overflow-wrap:anywhere; user-select:all; } #phoneOff { background:var(--bg); }
 @media (hover:hover) { .idle.open:not(:hover, :focus-within) #mini { opacity:0; } }
 
@@ -196,25 +1602,10 @@ dl { display:grid; grid-template-columns:auto 1fr; gap:4px 18px; margin:0 0 24px
 }
 @media (prefers-reduced-motion:reduce) { *, *::before { transition:none !important; } #loading i { width:100%; animation:none; opacity:.6; } }
 /* White logos need an edge to show on a pale card */
-.plate.logo { background:#dde4ee; } .plate img:not(.glow) { filter:drop-shadow(0 0 1px #0b1424b3) drop-shadow(0 1px 3px #0b142459); }
+.plate.logo { background:#dde4ee; } .plate img:not(.glow) { filter:drop-shadow(0 0 1px #0b1424b3); }
 /* Buttons in the middle always win over the panel's shading */
 #panel { pointer-events:none; } #panel > .keys > *, #seek { pointer-events:auto; } .idle.open #panel * { pointer-events:none; }
 #message { z-index:1; pointer-events:none; } #message a, #message button { pointer-events:auto; } #back, #unmute, #toast, #mini { z-index:2; }
-.bad ~ #panel { background:none; padding-top:0; } #failed > #getVlc, #failed > #getVlc:hover { background:none; } #getVlc { flex-basis:100%; color:inherit; font-size:16px; text-underline-offset:3px; padding:6px; }
-#message.bad { bottom:190px; gap:16px; align-content:center; } body.watch.guide #message.bad { bottom:0; } .bad ~ #panel :is(#mute, #pip, #full, #cast, .gap) { display:none; }
-@media (max-width:820px) { #message.bad .plate { width:190px; } #message.bad #messageText { font-size:18px; } }
-@media (max-height:600px) { #message.bad .plate { display:none; } }
-@media (max-height:480px) { #message.bad { bottom:100px; } }
-/* Room for the notch and the home bar */
-:root { --top:env(safe-area-inset-top, 0px); --foot:env(safe-area-inset-bottom, 0px); --left:env(safe-area-inset-left, 0px); --right:env(safe-area-inset-right, 0px); }
-#browser { padding:var(--top) var(--right) 0 var(--left); }
-#back { margin:var(--top) 0 0 var(--left); } #toast, #unmute { margin:var(--top) var(--right) 0 0; }
-#panel { padding-left:calc(16px + var(--left)); padding-right:calc(16px + var(--right)); padding-bottom:calc(14px + var(--foot)); }
-body:not(.watch) #stage { margin:0 var(--right) var(--foot) 0; }
-body.watch.guide #browser { padding-top:0; }
-@media (max-width:820px) { body.watch.guide :is(#pip, #cast, .gap) { display:none; } }
-.q.vlcTag { right:auto; left:7px; }
-#hint { display:flex; align-items:center; gap:12px; margin:0 0 18px; padding:13px 8px 13px 16px; border-radius:12px; background:var(--surface); font-size:15px; } #hint span { flex:1; } #hint .icon { background:none; }
 </style>
 </head>
 <body>
@@ -235,7 +1626,6 @@ body.watch.guide #browser { padding-top:0; }
   <symbol id="i-prev" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
   <symbol id="i-next" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   <symbol id="i-guide" viewBox="0 0 24 24"><path d="M4 6h4M4 12h4M4 18h4M12 6h8M12 12h8M12 18h8"/></symbol>
-  <symbol id="i-cast" viewBox="0 0 24 24"><path d="M6 17H4.500A1.500 1.500 0 0 1 3 15.500v-9A1.500 1.500 0 0 1 4.500 5h15A1.500 1.500 0 0 1 21 6.500v9a1.500 1.500 0 0 1-1.500 1.500H18"/><path d="m12 14 5 6H7z" fill="currentColor"/></symbol>
   <symbol id="i-pip" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1.500"/><path d="M12.500 12.500h5v3.500h-5z" fill="currentColor"/></symbol>
   <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4.500h5M20 9V4.500h-5M4 15v4.500h5M20 15v4.500h-5"/></symbol>
 </svg>
@@ -244,6 +1634,7 @@ body.watch.guide #browser { padding-top:0; }
   <div id="side">
     <div id="brand"><svg class="i"><use href="#i-tv"/></svg>IPTV Player</div>
     <div id="groups" role="group" aria-label="Category"></div>
+    <button id="phoneBtn" hidden><svg class="i"><use href="#i-phone"/></svg>Phone and TV</button>
     <div class="themes" role="group" aria-label="Colour"></div>
   </div>
   <div class="tools">
@@ -254,7 +1645,6 @@ body.watch.guide #browser { padding-top:0; }
     <button class="icon" id="closeGuide" aria-label="Close guide" title="Close guide"><svg class="i"><use href="#i-close"/></svg></button>
   </div>
   <div id="wall">
-    <div id="hint" hidden><span>For full screen, tap Share, then Add to Home Screen.</span><button class="icon" id="hintOff" aria-label="Close tip"><svg class="i"><use href="#i-close"/></svg></button></div>
     <div id="home"></div>
     <h1 id="heading" role="status">Loading channels&hellip;</h1>
     <ul class="tiles" id="list"></ul>
@@ -263,16 +1653,16 @@ body.watch.guide #browser { padding-top:0; }
 </section>
 
 <section id="stage" aria-label="Player" hidden>
-  <video id="video" playsinline x-webkit-airplay="allow"></video>
+  <video id="video" playsinline></video>
   <div id="cover"></div>
   <div id="message">
     <div id="coverPlate"></div>
     <p id="messageText" role="status"></p>
     <div id="loading"><i></i></div>
     <div id="failed" hidden>
+      <button id="setup" hidden>Download and continue</button>
       <button id="skip">Try next channel</button>
       <a class="btn vlc" id="vlcMain">Open in VLC</a>
-      <a id="getVlc" href="https://apps.apple.com/app/id650377962" target="_blank" rel="noopener">Get VLC from the App Store</a>
     </div>
   </div>
   <button id="back"><svg class="i"><use href="#i-back"/></svg>All channels</button>
@@ -290,8 +1680,9 @@ body.watch.guide #browser { padding-top:0; }
       <button class="icon" id="next" aria-label="Next channel" title="Next channel"><svg class="i"><use href="#i-next"/></svg></button>
       <button id="guideBtn" aria-pressed="false"><svg class="i"><use href="#i-guide"/></svg>Guide</button>
       <button class="icon" id="fav" title="Favourite"><svg class="i starry"><use href="#i-star"/></svg></button>
-      <button class="icon" id="cast" aria-label="AirPlay" title="AirPlay" hidden><svg class="i"><use href="#i-cast"/></svg></button>
-      <button class="icon" id="pip" aria-label="Pop out" title="Pop out"><svg class="i"><use href="#i-pip"/></svg></button>
+      <a class="btn vlc wide">Open in VLC</a>
+      <button id="toTv" hidden><svg class="i"><use href="#i-tv"/></svg>Play on TV</button>
+      <button class="icon wide" id="pip" aria-label="Pop out" title="Pop out"><svg class="i"><use href="#i-pip"/></svg></button>
       <button class="icon" id="full" aria-label="Full screen" title="Full screen"><svg class="i"><use href="#i-full"/></svg></button>
     </div>
   </div>
@@ -315,8 +1706,31 @@ body.watch.guide #browser { padding-top:0; }
   </form>
 </dialog>
 
+<dialog id="phone" aria-labelledby="phoneTitle">
+  <h2 id="phoneTitle">Watch on another screen</h2>
+  <div class="keys" id="kinds" role="group" aria-label="Screen"><button id="kindTv" aria-pressed="true">TV</button><button id="kindPhone" aria-pressed="false">Phone</button></div>
+  <p id="phoneText" hidden></p>
+  <div id="forTv">
+    <ol>
+      <li><b>Open the web browser on your TV</b><span id="tvTip"></span></li>
+      <li><b>Go to this address</b><span id="tvAddress"></span></li>
+      <li><b>Click Allow here when the TV shows a code</b><span id="tvWaiting"></span></li>
+    </ol>
+    <p id="tvState" role="status"></p>
+    <p class="quiet">Using an HDMI cable instead? <a href="/tv">Open the TV screen on this computer</a></p>
+  </div>
+  <div id="forPhone" hidden>
+    <p>Connect your phone to the same Wi-Fi, then point its camera at this code.</p>
+    <div id="qr"></div><p id="phoneLink"></p>
+  </div>
+  <p class="quiet">Keep this computer on while you watch.</p>
+  <div class="keys"><button class="main" id="phoneDone">Done</button><button id="phoneOff">Stop sharing</button></div>
+</dialog>
+
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
 <script>
-const DEFAULT = "https://iptv-org.github.io/iptv/index.m3u", FAVS = "\u2605";
+const LOCAL = __LOCAL__, TOKEN = "__TOKEN__", DEFAULT = "__PLAYLIST__", FAVS = "\u2605";
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const icon = name => { const s = el("span"); s.innerHTML = '<svg class="i"><use href="#i-' + name + '"/></svg>'; return s.firstChild; };
@@ -325,11 +1739,12 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
 };
-let all = [], view = [], shown = 0, current = null;
-let preferred = store.get("lang", "tel"), picked = "", startTimer;
+let all = [], view = [], shown = 0, current = null, hls = null;
+let preferred = store.get("lang", "tel"), picked = "", soundTimer, startTimer, converting = false;
 let group = store.get("group", ""), hdOnly = store.get("hd", false);
 const ALL = "*", THEMES = { midnight: "Midnight", graphite: "Graphite", emerald: "Emerald", daylight: "Daylight" };
 const TINTS = ["#2463c9", "#0f8577", "#c4500f", "#6741c9", "#b3265a", "#2d7d3f", "#96690a", "#41617f"];   // tiles without a logo
+const dolby = new Set(store.get("dolby", []));   // channels that need their sound converted
 const favs = new Set(store.get("favs", []));
 
 const regions = new Intl.DisplayNames(["en"], { type: "region" });
@@ -340,8 +1755,7 @@ const languages = new Intl.DisplayNames(["en"], { type: "language", fallback: "n
 function languageName(code) {
   try { return code && code !== "und" ? languages.of(code) || "" : ""; } catch { return ""; }
 }
-// A secure page may only play secure streams. The rest open in the VLC app.
-const needsVlc = c => location.protocol === "https:" && c.url.startsWith("http:");
+const link = (path, params) => path + "?" + new URLSearchParams({ t: TOKEN, ...params });
 
 /* ---- Colour ---- */
 function setTheme(name) {
@@ -366,67 +1780,29 @@ function tidy(c) {
   c.title = c.name.replace(/\s*(\(\d{3,4}[pi]\)|\[[^\]]+\])/g, "").trim() || c.name;
   c.groups = c.groups.filter(g => g !== "Undefined");
   c.place = c.country ? countryName(c.country) : "";
-  c.vlc = needsVlc(c);
-  c.note = c.vlc ? "Opens in VLC" : notes.includes("Geo-blocked") ? "May be blocked here" : notes.includes("Not 24/7") ? "Not always on" : "";
+  c.note = notes.includes("Geo-blocked") ? "May be blocked here" : notes.includes("Not 24/7") ? "Not always on" : "";
   c.find = (c.title + " " + c.place).toLowerCase();
   return c;
 }
 
-/* ---- Reading the playlist ---- */
-function parse(text) {
-  const channels = []; let c = null;
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (line.startsWith("#EXTINF")) {
-      const attrs = {};
-      const rest = line.replace(/([\w-]+)="([^"]*)"/g, (_, key, value) => { attrs[key] = value; return ""; });
-      const id = attrs["tvg-id"] || "";
-      c = { name: rest.slice(rest.indexOf(",") + 1).trim() || attrs["tvg-name"] || "Unnamed channel", logo: (attrs["tvg-logo"] || "").replace(/^http:/, location.protocol === "https:" ? "https:" : "http:"),
-        groups: (attrs["group-title"] || "").split(";").map(g => g.trim()).filter(Boolean), country: id.match(/\.([a-z]{2})(?:@|$)/)?.[1] || "" };
-    } else if (line && !line.startsWith("#") && c) {
-      if (/^https?:\/\//.test(line)) channels.push({ ...c, url: line });
-      c = null;
-    }
-  }
-  return channels;
-}
-
-// The last copy is kept on the phone, so the app opens at once and refreshes behind the scenes.
-const saved = { async open() { try { return await caches.open("playlist"); } catch { return null; } } };
-let loading = 0;
 async function load(address) {
-  const mine = ++loading;
   $("heading").textContent = "Loading channels\u2026";
   $("empty").hidden = true; list.replaceChildren(); body.classList.remove("home");
-  store.set("playlist", address);
-  const box = await saved.open(), key = "https://playlist.local/" + encodeURIComponent(address);
-  const old = await box?.match(key).then(r => r?.text()).catch(() => "");
-  if (mine !== loading) return;
-  if (old) show(parse(old));
   try {
-    const res = await fetch(address);
-    if (!res.ok) throw new Error("The playlist's website answered with error " + res.status + ".");
-    const text = await res.text(), channels = parse(text);
-    if (mine !== loading) return;
-    if (!channels.length) throw new Error("There are no channels at that address. Check that it's an M3U playlist.");
-    box?.put(key, new Response(text)).catch(() => {});
-    if (!old) show(channels);
-    else if (text !== old) fresh = channels;   // shown next time you're back on the wall
+    const res = await fetch(link("/playlist", { u: address }));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    all = data.map(tidy);
+    store.set("playlist", address);
+    const codes = [...new Set(all.map(c => c.country).filter(Boolean))].map(c => [c, countryName(c)]).sort((a, b) => a[1].localeCompare(b[1]));
+    $("country").replaceChildren(new Option("All countries", ""), ...codes.map(([v, t]) => new Option(t, v)));
+    $("country").value = store.get("country", "in");
+    if ($("country").selectedIndex < 0) $("country").value = "";
+    filter(); savePrefs();
   } catch (e) {
-    if (mine !== loading || old) return;
     $("heading").textContent = "Couldn't load the channels";
-    nothing(e instanceof TypeError ? "Check your internet connection. If you changed the playlist address, that website may not allow other pages to read it." : e.message, "Try again", () => load(address));
+    nothing(e instanceof TypeError ? "The app isn't answering. Check that its window is still open." : e.message, "Try again", () => load(address));
   }
-}
-let fresh = null;
-function show(channels) {
-  fresh = null;
-  all = channels.map(tidy);
-  const codes = [...new Set(all.map(c => c.country).filter(Boolean))].map(c => [c, countryName(c)]).sort((a, b) => a[1].localeCompare(b[1]));
-  $("country").replaceChildren(new Option("All countries", ""), ...codes.map(([v, t]) => new Option(t, v)));
-  $("country").value = store.get("country", "in");
-  if ($("country").selectedIndex < 0) $("country").value = "";
-  filter();
 }
 
 function nothing(text, label, run) {
@@ -478,7 +1854,7 @@ function drawHome() {
   if (!body.classList.contains("home")) return $("home").replaceChildren();
   const recent = store.get("recent", []).map(u => all.find(c => c.url === u)).filter(Boolean);
   // Rows lead with channels that have a logo and a sharper picture
-  const nice = channels => [...channels].sort((a, b) => a.vlc - b.vlc || !!b.logo - !!a.logo || b.height - a.height);
+  const nice = channels => [...channels].sort((a, b) => !!b.logo - !!a.logo || b.height - a.height);
   const speaks = languageName(preferred), own = speaks ? nice(view.filter(c => c.title.includes(speaks))) : [];
   const count = {};
   for (const c of view) for (const g of c.groups) count[g] = (count[g] || 0) + 1;
@@ -576,14 +1952,14 @@ function dressAll() {
 function favourite(c) {
   favs.has(c.url) ? favs.delete(c.url) : favs.add(c.url);
   store.set("favs", [...favs]);
-  dressAll(); drawGroups();
+  dressAll(); drawGroups(); savePrefs();
 }
 
 /* ---- Watching, browsing, guide ---- */
 function setMode(watch, fromHistory) {
   if (watch === body.classList.contains("watch")) return;
   body.classList.toggle("watch", watch);
-  if (!watch) { setGuide(false); fresh ? show(fresh) : drawHome(); if (document.fullscreenElement) document.exitFullscreen(); }
+  if (!watch) { setGuide(false); drawHome(); if (document.fullscreenElement) document.exitFullscreen(); }
   drawGroups();
   if (!fromHistory) watch ? history.pushState({ watch: true }, "") : history.back();
   rest();
@@ -635,65 +2011,74 @@ function say(text, failed = false, best = "skip") {
   $("messageText").textContent = text || "";
   $("loading").hidden = failed;
   $("failed").hidden = !failed;
+  $("setup").hidden = best !== "setup";
+  $("setup").classList.toggle("main", best === "setup");
   $("vlcMain").classList.toggle("main", best === "vlc");
   $("skip").classList.toggle("main", best === "skip");
 }
 
 function stop() {
-  clearTimeout(startTimer);
+  clearTimeout(startTimer); clearTimeout(soundTimer);
+  if (hls) { hls.destroy(); hls = null; }
   video.removeAttribute("src"); video.load();
   $("seek").hidden = true;
   showAudio(); showPlay();
 }
+function endConversion() {
+  if (converting) { converting = false; fetch(link("/convert")).catch(() => {}); }
+}
 $("off").onclick = () => {
-  stop();
+  stop(); endConversion();
   current = null; stage.hidden = true; document.title = "IPTV Player"; dressAll();
 };
 
 /* ---- Audio language ---- */
-// Safari lists a stream's languages itself
-const tracksNow = () => [...(video.audioTracks || [])];
-const trackName = (t, i) => languageName(t.language) || t.label || "Track " + (i + 1);
+const trackName = t => languageName(t.lang) || t.name || "Track " + (t.id + 1);
 
-function useTrack(track) {
-  for (const t of tracksNow()) if (t !== track) t.enabled = false;
-  if (!track.enabled) track.enabled = true;
+function vlcLinks() {
+  const c = current;
+  if (!c) return;
+  for (const a of document.querySelectorAll(".vlc")) a.href = link("/vlc", { u: c.url, ua: c.ua, ref: c.ref, n: c.title, lang: picked || preferred });
 }
 
 // Choose the language picked for this channel, or else the preferred one, if the stream has it.
-let choosing;
 function chooseAudio() {
-  clearTimeout(choosing);
-  choosing = setTimeout(() => {
-    const tracks = tracksNow(), want = languageName(picked || preferred).toLowerCase();
-    const match = want && tracks.find((t, i) => trackName(t, i).toLowerCase().includes(want));
-    if (match && !match.enabled) useTrack(match);
-    showAudio();
-  }, 60);   // tracks arrive one by one
+  const tracks = hls ? hls.audioTracks : [];
+  const want = languageName(picked || preferred).toLowerCase();
+  const match = want && tracks.find(t => trackName(t).toLowerCase().includes(want));
+  if (match && match.id !== hls.audioTrack) hls.audioTrack = match.id;
+  showAudio();
 }
-video.audioTracks?.addEventListener("addtrack", chooseAudio);
-video.audioTracks?.addEventListener("removetrack", showAudio);
-video.audioTracks?.addEventListener("change", showAudio);
-video.addEventListener("loadedmetadata", chooseAudio);
 
 function showAudio() {
-  const tracks = tracksNow();
+  const tracks = hls ? hls.audioTracks : [];
   $("audioField").hidden = tracks.length < 2;
   const names = tracks.map(trackName);
   $("audio").replaceChildren(...tracks.map((t, i) => {
     const copy = names.slice(0, i).filter(n => n === names[i]).length;
-    return new Option(names[i] + (copy ? " " + (copy + 1) : ""), i);
+    return new Option(names[i] + (copy ? " " + (copy + 1) : ""), t.id);
   }));
-  $("audio").value = tracks.findIndex(t => t.enabled);
+  if (tracks.length) $("audio").value = hls.audioTrack;
 }
 
 $("audio").onchange = () => {
-  const track = tracksNow()[+$("audio").value];
-  if (track) { useTrack(track); picked = track.language || ""; }
+  hls.audioTrack = +$("audio").value;
+  picked = hls.audioTracks[hls.audioTrack].lang || "";
+  vlcLinks();
   $("audio").blur();
 };
 
 /* ---- Picture ---- */
+// Start at the sharpest quality up to 1080p rather than working up to it.
+function bestQuality() {
+  let best = -1;
+  hls.levels.forEach((l, i) => {
+    const b = hls.levels[best], fits = l.height <= 1080;
+    if (!b || (fits && b.height > 1080) || (fits === b.height <= 1080 && (l.height - b.height || l.bitrate - b.bitrate) > 0)) best = i;
+  });
+  if (hls.levels.length > 1) hls.currentLevel = best;
+}
+
 function showFacts() {
   const c = current, h = video.videoHeight;
   if (!c) return;
@@ -703,9 +2088,18 @@ function showFacts() {
 }
 video.addEventListener("resize", showFacts);
 
+// Three stalls in a minute: let the quality drop to what the connection can manage.
+let stalls = [];
+video.addEventListener("waiting", () => {
+  if (!hls || !$("message").hidden || video.currentTime < 3) return;
+  const now = Date.now();
+  stalls = [...stalls.filter(t => now - t < 60000), now];
+  if (stalls.length >= 3) { stalls = []; hls.currentLevel = -1; }
+});
+
 /* ---- Playing ---- */
 function play(c) {
-  stop();
+  stop(); endConversion();
   current = c; picked = "";
   stage.hidden = false;
   setMode(true);
@@ -714,21 +2108,47 @@ function play(c) {
   $("cover").replaceChildren(...(c.logo ? [glow(c)] : []));
   $("cover").style.setProperty("--tint", tint(c));
   $("coverPlate").replaceChildren(plateFor(c));
-  showFacts(); dressAll();
-  $("vlcMain").href = "vlc-x-callback://x-callback-url/stream?url=" + encodeURIComponent(c.url);
-  if (c.vlc) return say(c.title + " has an old, unsecured address, and iPhone browsers block those. The free VLC app can play it.", true, "vlc");
-  if (!video.canPlayType("application/vnd.apple.mpegurl")) return say("This browser can't play live channels by itself. Open this page in Safari on your iPhone.", true, "vlc");
+  showFacts(); dressAll(); vlcLinks();
+  if (dolby.has(c.url)) return convert(c);
   say("Connecting to " + c.title);
-  startTimer = setTimeout(() => { if (!$("message").hidden && $("failed").hidden) fail(c); }, 25000);
-  video.src = c.url;
-  begin();
+  start(c, link("/relay", { u: c.url, ua: c.ua, ref: c.ref }), false);
 }
 
 function fail(c) {
   if (current !== c) return;
   stop();
-  say(c.title + " isn't playing. It may be offline, or blocked in your region.", true);
+  say(c.title + " isn't playing. It may be offline, blocked in your region, or in a format browsers can't play.", true);
 }
+
+// Most browsers can't play Dolby (AC-3) sound, so the app converts it while you watch.
+async function convert(c, found = false) {
+  if (current !== c) return;
+  if (found) { dolby.add(c.url); store.set("dolby", [...dolby]); }
+  stop();
+  converting = true;
+  say("Getting " + c.title + " ready. This takes a few seconds.");
+  let result;
+  try { result = await (await fetch(link("/convert", { u: c.url, ua: c.ua, ref: c.ref }))).json(); }
+  catch { result = { error: "The app isn't answering. Check that its window is still open." }; }
+  if (current !== c) return;
+  if (result.src) return start(c, result.src, true);
+  converting = false;
+  if (result.setup && !LOCAL) return say(c.title + " needs converting first. On your computer, play this channel once and choose Download and continue. Then try again here.", true);
+  if (result.setup) return say(c.title + " uses a format this browser can't play, usually Dolby sound. The app can convert it as you watch with FFmpeg, a free program. It's a one-time download of about 40 MB.", true, "setup");
+  dolby.delete(c.url); store.set("dolby", [...dolby]);
+  if (result.silent) return start(c, link("/relay", { u: c.url, ua: c.ua, ref: c.ref }), true);
+  say(c.title + " couldn't be converted. " + result.error, true, "vlc");
+}
+
+$("setup").onclick = async () => {
+  const c = current;
+  say("Downloading the converter. This can take a minute or two.");
+  let result;
+  try { result = await (await fetch(link("/setup"))).json(); }
+  catch { result = { error: "The app isn't answering. Check that its window is still open." }; }
+  if (current !== c) return;
+  if (result.ready) convert(c); else say(result.error, true, "vlc");
+};
 
 function begin() {
   video.play().catch(e => {
@@ -739,13 +2159,44 @@ function begin() {
   });
 }
 
-video.addEventListener("error", () => { if (current && video.getAttribute("src")) fail(current); });
-video.addEventListener("playing", () => {
-  const c = current;
-  if (!c) return;
-  say(""); rest();
-  store.set("recent", [c.url, ...store.get("recent", []).filter(u => u !== c.url)].slice(0, 13));
-});
+function start(c, src, converted) {
+  stalls = [];
+  const giveUp = () => fail(c);
+  startTimer = setTimeout(() => { if (!$("message").hidden && $("failed").hidden) giveUp(); }, 25000);
+  if (window.Hls && Hls.isSupported()) {
+    let recovered = false;
+    hls = new Hls();
+    hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, chooseAudio);
+    hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, showAudio);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => { bestQuality(); begin(); });
+    hls.on(Hls.Events.ERROR, (_, e) => {
+      const D = Hls.ErrorDetails;
+      if (!converted && (e.details === D.MANIFEST_INCOMPATIBLE_CODECS_ERROR || e.details === D.BUFFER_ADD_CODEC_ERROR ||
+          (e.details === D.FRAG_PARSING_ERROR && e.frag?.type === "audio"))) return convert(c, true);
+      if (!e.fatal) return;
+      if (e.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) { recovered = true; hls.recoverMediaError(); }
+      else if (e.type === Hls.ErrorTypes.MEDIA_ERROR && !converted) convert(c, true);
+      else giveUp();
+    });
+    hls.loadSource(src);
+    hls.attachMedia(video);
+  } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+    video.src = src;
+    video.onerror = () => { if (video.getAttribute("src")) giveUp(); };
+    begin();
+  } else {
+    say("The video player didn't load. Check your internet connection, then refresh the page.", true);
+  }
+  // Picture but no sound usually means Dolby too
+  video.onplaying = () => {
+    say(""); rest();
+    store.set("recent", [c.url, ...store.get("recent", []).filter(u => u !== c.url)].slice(0, 13));
+    clearTimeout(soundTimer);
+    if (!converted) soundTimer = setTimeout(() => {
+      if (current === c && !video.paused && ((video.webkitAudioDecodedByteCount === 0 && video.webkitVideoDecodedByteCount > 0) || video.mozHasAudio === false)) convert(c, true);
+    }, 4000);
+  };
+}
 
 function step(by) {
   if (!view.length) return;
@@ -765,7 +2216,7 @@ function showVolume() {
   store.set("volume", video.volume);
   if (!video.muted) $("unmute").hidden = true;
 }
-const toggle = () => { if (current && $("message").classList.contains("bad")) return play(current); if ($("message").hidden) video.paused ? video.play() : video.pause(); };
+const toggle = () => { if ($("message").hidden) video.paused ? video.play() : video.pause(); };
 const setVolume = v => { video.muted = false; video.volume = Math.min(1, Math.max(0, v)); };
 function fullScreen() {
   if (document.fullscreenElement) document.exitFullscreen();
@@ -775,7 +2226,7 @@ function fullScreen() {
 video.volume = store.get("volume", 1);
 video.addEventListener("play", showPlay); video.addEventListener("pause", () => { showPlay(); stage.classList.remove("idle"); }); video.addEventListener("volumechange", showVolume);
 video.addEventListener("timeupdate", () => {
-  const recorded = isFinite(video.duration) && video.duration > 0 && video.duration < 1e6;
+  const recorded = isFinite(video.duration) && video.duration > 0 && !(hls && hls.levels[hls.currentLevel]?.details?.live);
   $("seek").hidden = !recorded;
   if (recorded && document.activeElement !== $("seek")) { $("seek").max = video.duration; $("seek").value = video.currentTime; }
 });
@@ -788,16 +2239,12 @@ $("next").onclick = $("skip").onclick = () => step(1);
 $("fav").onclick = () => favourite(current);
 $("full").onclick = fullScreen;
 $("pip").hidden = !document.pictureInPictureEnabled;
-if (window.WebKitPlaybackTargetAvailabilityEvent) {
-  video.addEventListener("webkitplaybacktargetavailabilitychanged", e => { $("cast").hidden = e.availability !== "available"; });
-  $("cast").onclick = () => video.webkitShowPlaybackTargetPicker();
-}
 $("pip").onclick = () => (document.pictureInPictureElement ? document.exitPictureInPicture() : video.requestPictureInPicture()).catch(() => {});
 video.onclick = () => revealed ? revealed = false : toggle(); video.ondblclick = fullScreen;
 showPlay(); showVolume();
 
 addEventListener("keydown", e => {
-  if (e.ctrlKey || e.metaKey || e.altKey || $("settings").open) return;
+  if (e.ctrlKey || e.metaKey || e.altKey || $("settings").open || $("phone").open) return;
   const watch = body.classList.contains("watch"), k = e.key.toLowerCase();
   if (k === "escape" && watch) return body.classList.contains("guide") ? setGuide(false) : setMode(false);
   if (e.target.matches("input, select")) return;
@@ -819,12 +2266,88 @@ wall.addEventListener("scroll", () => {
 });
 let typing;
 $("search").oninput = () => { clearTimeout(typing); typing = setTimeout(filter, 120); };
-$("country").onchange = () => { store.set("country", $("country").value); filter(); };
+$("country").onchange = () => { store.set("country", $("country").value); filter(); savePrefs(); };
 $("hd").onclick = () => { hdOnly = !hdOnly; store.set("hd", hdOnly); filter(); };
 
+/* ---- Phone ---- */
 $("unmute").onclick = () => { video.muted = false; };
-$("hint").hidden = !/iPhone|iPad/.test(navigator.userAgent) || navigator.standalone || store.get("hintOff", false);
-$("hintOff").onclick = () => { store.set("hintOff", true); $("hint").hidden = true; };
+$("phoneBtn").hidden = !LOCAL;
+const TIPS = [   // where each TV keeps its browser
+  [/samsung/i, "On your Samsung, press Home and open Internet."], [/\blg\b|lge/i, "On your LG, press Home and open Web Browser."],
+  [/amazon/i, "On Fire TV, open Silk Browser. It's free in the Appstore."],
+  [/roku|apple/i, "This one has no web browser. Use an HDMI cable, or AirPlay from your phone."],
+  [/sony|tcl|google|philips|xiaomi|panasonic|sharp/i, "If your TV has no browser, install a free one from Google Play, such as TV Bro."],
+];
+let phoneTimer, lastWaiting = "";
+async function showDevices() {
+  clearTimeout(phoneTimer);
+  if (!$("phone").open) return;
+  try {
+    const d = await (await fetch(link("/devices"))).json();
+    const tvs = d.found, text = tvs.map(t => t.name + " " + t.maker + " " + t.model).join(" ");
+    const tips = TIPS.filter(([match]) => match.test(text)).map(t => t[1]);
+    $("tvTip").textContent = (tvs.length ? "Found on your Wi-Fi: " + tvs.map(t => t.name + (t.maker && !t.name.toLowerCase().includes(t.maker.split(" ")[0].toLowerCase()) ? " (" + t.maker.split(" ")[0] + ")" : "")).join(", ") + ". " : "")
+      + (tips.join(" ") || "It's usually called Internet or Web Browser. The TV must be on the same Wi-Fi as this computer.");
+    $("tvAddress").textContent = d.address;
+    const key = JSON.stringify(d.waiting);
+    if (key !== lastWaiting || !$("tvWaiting").firstChild) {
+      lastWaiting = key;
+      $("tvWaiting").replaceChildren(...(d.waiting.length ? d.waiting.map(w => {
+        const row = el("span", "ask"), yes = el("button", "main", "Allow");
+        yes.onclick = () => { yes.disabled = true; fetch(link("/allow", { id: w.id })); };
+        row.append(el("strong", "", w.code), el("span", "", w.name), yes);
+        return row;
+      }) : ["Waiting for your TV\u2026"]));
+    }
+    $("tvState").textContent = d.tv ? "Your TV is connected" + (d.now ? " and playing " + d.now + "." : ". Use its remote, or play a channel here and click Play on TV.") : "";
+    $("toTv").hidden = !d.tv;
+  } catch {}
+  phoneTimer = setTimeout(showDevices, 1500);
+}
+function pickKind(tv) {
+  $("kindTv").setAttribute("aria-pressed", tv); $("kindPhone").setAttribute("aria-pressed", !tv);
+  $("forTv").hidden = !tv; $("forPhone").hidden = tv;
+}
+$("kindTv").onclick = () => pickKind(true); $("kindPhone").onclick = () => pickKind(false);
+$("phoneBtn").onclick = async () => {
+  let data;
+  savePrefs(true);
+  try { data = await (await fetch(link("/share", { on: 1 }))).json(); }
+  catch { data = { error: "The app isn't answering. Check that its window is still open." }; }
+  $("phoneText").textContent = data.error || ""; $("phoneText").hidden = !data.error;
+  $("kinds").hidden = $("forTv").hidden = !!data.error; $("forPhone").hidden = true; $("phoneOff").hidden = !data.address;
+  if (!data.error) pickKind(true);
+  $("phoneLink").textContent = data.address || ""; $("qr").replaceChildren();
+  if (data.address && window.qrcode) { const q = qrcode(0, "M"); q.addData(data.address); q.make(); $("qr").innerHTML = q.createSvgTag({ scalable: true, margin: 0 }); }
+  $("phone").showModal();
+  if (!data.error) showDevices();
+};
+$("phoneDone").onclick = () => $("phone").close();
+$("phoneOff").onclick = () => { fetch(link("/share", { on: 0 })).catch(() => {}); $("toTv").hidden = true; $("phone").close(); };
+
+// Send what's playing here to the TV
+$("toTv").onclick = async () => {
+  const c = current;
+  if (!c) return;
+  await fetch(link("/tvsend", { u: c.url, ua: c.ua, ref: c.ref, n: c.name, logo: c.logo, c: c.country, g: c.groups.join(";") })).catch(() => {});
+  video.pause(); toast("Playing on your TV");
+};
+async function tvStatus() {
+  if (!$("phone").open) try { $("toTv").hidden = !(await (await fetch(link("/tvstatus"))).json()).tv; } catch {}
+  setTimeout(tvStatus, 8000);
+}
+tvStatus();
+
+// The TV starts with this computer's favourites, country, language and colour
+let prefsTimer;
+function savePrefs(now) {
+  if (!LOCAL) return;
+  clearTimeout(prefsTimer);
+  prefsTimer = setTimeout(() => {
+    const starred = all.filter(c => favs.has(c.url)).slice(0, 200).map(({ name, logo, groups, country, ua, ref, url }) => ({ name, logo, groups, country, ua, ref, url }));
+    fetch(link("/prefs"), { method: "POST", body: JSON.stringify({ playlist: store.get("playlist", DEFAULT), country: $("country").value, lang: preferred, theme: store.get("theme", "midnight"), favs: starred.map(c => c.url), starred }) }).catch(() => {});
+  }, now ? 0 : 1500);
+}
 
 /* ---- Settings ---- */
 $("lang").replaceChildren(...["tel", "hin", "eng", "tam", "kan", "mal", "mar", "ben", "guj", "pan", "urd"]
@@ -834,11 +2357,37 @@ $("cancel").onclick = () => $("settings").close();
 $("settingsForm").onsubmit = () => {
   preferred = $("lang").value; picked = "";
   store.set("lang", preferred);
-  chooseAudio(); drawHome();
-  const address = $("address").value.trim().replace(/^http:/, location.protocol === "https:" ? "https:" : "http:") || DEFAULT;
+  if (hls) chooseAudio();
+  vlcLinks(); drawHome(); savePrefs();
+  const address = $("address").value.trim() || DEFAULT;
   if (address !== store.get("playlist", DEFAULT)) load(address);
 };
 load(store.get("playlist", DEFAULT));
 </script>
 </body>
 </html>
+"""
+
+
+def main():
+    global main_server
+    main_server = make_server("127.0.0.1")
+    address = "http://127.0.0.1:%d/" % main_server.server_address[1]
+    print("IPTV Player is running at " + address)
+    if settings["share"]:
+        try:
+            sharing.turn_on()
+            print("On your TV or phone, on the same Wi-Fi, open " + sharing.address())
+        except OSError:
+            pass  # not on a network right now
+    print("Keep this window open while you watch. Press Ctrl+C to quit.")
+    if "--no-browser" not in sys.argv:
+        threading.Timer(0.5, webbrowser.open, [address]).start()
+    try:
+        main_server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
